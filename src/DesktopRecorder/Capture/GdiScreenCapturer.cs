@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DesktopRecorder.Models;
 using DesktopRecorder.Native;
@@ -5,15 +6,31 @@ using DesktopRecorder.Native;
 namespace DesktopRecorder.Capture;
 
 /// <summary>
-/// Zero-allocation reusable GDI DIBSection screen/window/region capturer.
-/// Uses CPU-friendly DWM surface BitBlt to avoid AMD AMF / DXGI shared-texture
-/// black screens and GPU device resets on Ryzen AI 9 integrated graphics.
+/// Zero-allocation reusable GDI DIBSection screen/window/region capturer with optional cursor &amp; click ripple compositing.
+/// Uses CPU-friendly DWM surface BitBlt to avoid AMD AMF / DXGI shared-texture black screens on Ryzen AI 9 integrated graphics.
 /// </summary>
 public sealed class GdiScreenCapturer : IDisposable
 {
+    private struct ClickRipple
+    {
+        public int ScreenX;
+        public int ScreenY;
+        public long StartTimestamp;
+        public byte R;
+        public byte G;
+        public byte B;
+        public bool Active;
+    }
+
+    private const double RippleDurationSeconds = 0.34;
+    private readonly ClickRipple[] _ripples = new ClickRipple[8];
+    private bool _wasLeftDown;
+    private bool _wasRightDown;
+
     private readonly PixelRect _fixedRegion;
     private readonly nint _targetWindow;
     private readonly bool _drawCursor;
+    private readonly bool _highlightClicks;
 
     private nint _memDc;
     private nint _dibHandle;
@@ -27,12 +44,17 @@ public sealed class GdiScreenCapturer : IDisposable
     public int BufferByteLength { get; }
     public nint BufferPtr => _bitsPtr;
 
-    public GdiScreenCapturer(PixelRect captureRegion, bool drawCursor, nint targetWindowHandle = 0)
+    public GdiScreenCapturer(
+        PixelRect captureRegion,
+        bool drawCursor,
+        nint targetWindowHandle = 0,
+        bool highlightClicks = false)
     {
         PixelRect normalized = captureRegion.NormalizeForYuv420();
         _fixedRegion = normalized;
         _targetWindow = targetWindowHandle;
         _drawCursor = drawCursor;
+        _highlightClicks = highlightClicks;
 
         Width = normalized.Width;
         Height = normalized.Height;
@@ -100,7 +122,6 @@ public sealed class GdiScreenCapturer : IDisposable
         {
             if (!Win32Interop.IsWindow(_targetWindow) || Win32Interop.IsIconic(_targetWindow))
             {
-                // Window is minimized or closed; preserve the last valid frame cleanly
                 return false;
             }
 
@@ -140,7 +161,6 @@ public sealed class GdiScreenCapturer : IDisposable
             }
             else
             {
-                // Window was resized mid-recording: letterbox/pillarbox cleanly inside fixed encoder frame
                 Win32Interop.PatBlt(_memDc, 0, 0, Width, Height, Win32Interop.BLACKNESS);
 
                 double scale = Math.Min((double)Width / sourceRect.Width, (double)Height / sourceRect.Height);
@@ -163,6 +183,11 @@ public sealed class GdiScreenCapturer : IDisposable
                     Win32Interop.SRCCOPY);
             }
 
+            if (_highlightClicks)
+            {
+                UpdateAndDrawClickRipples(sourceRect, destX, destY, destW, destH);
+            }
+
             if (_drawCursor)
             {
                 DrawCursorOverlay(sourceRect, destX, destY, destW, destH);
@@ -173,6 +198,202 @@ public sealed class GdiScreenCapturer : IDisposable
         finally
         {
             Win32Interop.ReleaseDC(nint.Zero, screenDc);
+        }
+    }
+
+    private void UpdateAndDrawClickRipples(PixelRect sourceRect, int destX, int destY, int destW, int destH)
+    {
+        bool leftDown = (Win32Interop.GetAsyncKeyState(Win32Interop.VK_LBUTTON) & 0x8000) != 0;
+        bool rightDown = (Win32Interop.GetAsyncKeyState(Win32Interop.VK_RBUTTON) & 0x8000) != 0;
+
+        bool hasCursorPos = Win32Interop.GetCursorPos(out Win32Interop.POINT cursorPt);
+        long now = Stopwatch.GetTimestamp();
+
+        if (hasCursorPos)
+        {
+            if (leftDown && !_wasLeftDown)
+            {
+                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 56, g: 189, b: 248); // Sky Blue
+            }
+            if (rightDown && !_wasRightDown)
+            {
+                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 245, g: 158, b: 11); // Amber
+            }
+        }
+
+        _wasLeftDown = leftDown;
+        _wasRightDown = rightDown;
+
+        double scaleX = (double)destW / Math.Max(1, sourceRect.Width);
+        double scaleY = (double)destH / Math.Max(1, sourceRect.Height);
+
+        // Subtle held-down halo at live cursor tip
+        if (hasCursorPos && (leftDown || rightDown))
+        {
+            int cx = destX + (int)Math.Round((cursorPt.X - sourceRect.X) * scaleX);
+            int cy = destY + (int)Math.Round((cursorPt.Y - sourceRect.Y) * scaleY);
+            byte hr = leftDown ? (byte)56 : (byte)245;
+            byte hg = leftDown ? (byte)189 : (byte)158;
+            byte hb = leftDown ? (byte)248 : (byte)11;
+            DrawAlphaCircleFilled(cx, cy, radius: 10f, hr, hg, hb, alpha: 75);
+        }
+
+        // Expanding fade-out click rings
+        for (int i = 0; i < _ripples.Length; i++)
+        {
+            if (!_ripples[i].Active)
+            {
+                continue;
+            }
+
+            double elapsed = (now - _ripples[i].StartTimestamp) / (double)Stopwatch.Frequency;
+            if (elapsed >= RippleDurationSeconds || elapsed < 0)
+            {
+                _ripples[i].Active = false;
+                continue;
+            }
+
+            float progress = (float)(elapsed / RippleDurationSeconds);
+            float radius = 7f + progress * 23f;
+            byte alpha = (byte)Math.Clamp((int)(MathF.Pow(1f - progress, 1.4f) * 220f), 0, 255);
+
+            int rx = destX + (int)Math.Round((_ripples[i].ScreenX - sourceRect.X) * scaleX);
+            int ry = destY + (int)Math.Round((_ripples[i].ScreenY - sourceRect.Y) * scaleY);
+
+            DrawAlphaRing(rx, ry, radius, thickness: 2.6f, _ripples[i].R, _ripples[i].G, _ripples[i].B, alpha);
+        }
+    }
+
+    private void SpawnRipple(int screenX, int screenY, long timestamp, byte r, byte g, byte b)
+    {
+        int targetIdx = 0;
+        long oldestTs = long.MaxValue;
+
+        for (int i = 0; i < _ripples.Length; i++)
+        {
+            if (!_ripples[i].Active)
+            {
+                targetIdx = i;
+                break;
+            }
+            if (_ripples[i].StartTimestamp < oldestTs)
+            {
+                oldestTs = _ripples[i].StartTimestamp;
+                targetIdx = i;
+            }
+        }
+
+        _ripples[targetIdx] = new ClickRipple
+        {
+            ScreenX = screenX,
+            ScreenY = screenY,
+            StartTimestamp = timestamp,
+            R = r,
+            G = g,
+            B = b,
+            Active = true
+        };
+    }
+
+    private unsafe void DrawAlphaRing(int cx, int cy, float radius, float thickness, byte r, byte g, byte b, byte alpha)
+    {
+        if (alpha == 0 || _bitsPtr == nint.Zero)
+        {
+            return;
+        }
+
+        float outer = radius + thickness * 0.5f + 1.0f;
+        float inner = Math.Max(0f, radius - thickness * 0.5f - 1.0f);
+        int minX = Math.Max(0, (int)MathF.Floor(cx - outer));
+        int maxX = Math.Min(Width - 1, (int)MathF.Ceiling(cx + outer));
+        int minY = Math.Max(0, (int)MathF.Floor(cy - outer));
+        int maxY = Math.Min(Height - 1, (int)MathF.Ceiling(cy + outer));
+
+        byte* basePtr = (byte*)_bitsPtr;
+        float halfThick = thickness * 0.5f;
+
+        for (int y = minY; y <= maxY; y++)
+        {
+            float dy = y - cy;
+            byte* rowPtr = basePtr + y * Stride;
+
+            for (int x = minX; x <= maxX; x++)
+            {
+                float dx = x - cx;
+                float distSq = dx * dx + dy * dy;
+                if (distSq > outer * outer || distSq < inner * inner)
+                {
+                    continue;
+                }
+
+                float dist = MathF.Sqrt(distSq);
+                float edgeDist = MathF.Abs(dist - radius);
+                if (edgeDist >= halfThick + 1.0f)
+                {
+                    continue;
+                }
+
+                float coverage = Math.Clamp(halfThick + 0.5f - edgeDist, 0f, 1f);
+                int srcA = (int)(alpha * coverage);
+                if (srcA <= 0)
+                {
+                    continue;
+                }
+
+                int invA = 255 - srcA;
+                byte* px = rowPtr + x * 4;
+                px[0] = (byte)((b * srcA + px[0] * invA) >> 8);
+                px[1] = (byte)((g * srcA + px[1] * invA) >> 8);
+                px[2] = (byte)((r * srcA + px[2] * invA) >> 8);
+                px[3] = 255;
+            }
+        }
+    }
+
+    private unsafe void DrawAlphaCircleFilled(int cx, int cy, float radius, byte r, byte g, byte b, byte alpha)
+    {
+        if (alpha == 0 || _bitsPtr == nint.Zero)
+        {
+            return;
+        }
+
+        float outer = radius + 1.0f;
+        int minX = Math.Max(0, (int)MathF.Floor(cx - outer));
+        int maxX = Math.Min(Width - 1, (int)MathF.Ceiling(cx + outer));
+        int minY = Math.Max(0, (int)MathF.Floor(cy - outer));
+        int maxY = Math.Min(Height - 1, (int)MathF.Ceiling(cy + outer));
+
+        byte* basePtr = (byte*)_bitsPtr;
+
+        for (int y = minY; y <= maxY; y++)
+        {
+            float dy = y - cy;
+            byte* rowPtr = basePtr + y * Stride;
+
+            for (int x = minX; x <= maxX; x++)
+            {
+                float dx = x - cx;
+                float distSq = dx * dx + dy * dy;
+                if (distSq > outer * outer)
+                {
+                    continue;
+                }
+
+                float dist = MathF.Sqrt(distSq);
+                float coverage = Math.Clamp(radius + 0.5f - dist, 0f, 1f);
+                int srcA = (int)(alpha * coverage);
+                if (srcA <= 0)
+                {
+                    continue;
+                }
+
+                int invA = 255 - srcA;
+                byte* px = rowPtr + x * 4;
+                px[0] = (byte)((b * srcA + px[0] * invA) >> 8);
+                px[1] = (byte)((g * srcA + px[1] * invA) >> 8);
+                px[2] = (byte)((r * srcA + px[2] * invA) >> 8);
+                px[3] = 255;
+            }
         }
     }
 
@@ -209,7 +430,6 @@ public sealed class GdiScreenCapturer : IDisposable
             hotspotX = iconInfo.xHotspot;
             hotspotY = iconInfo.yHotspot;
 
-            // Always release bitmaps allocated by GetIconInfo to prevent GDI handle leaks!
             if (iconInfo.hbmMask != nint.Zero)
             {
                 Win32Interop.DeleteObject(iconInfo.hbmMask);

@@ -12,7 +12,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>DesktopRecorder</AssemblyName>
     <Product>LiteCapture Desktop Recorder</Product>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,5 +26,15 @@
     <PackageReference Include="Sdcb.FFmpeg" Version="7.0.0" />
     <PackageReference Include="Sdcb.FFmpeg.runtime.windows-x64" Version="7.0.0" />
   </ItemGroup>
+
+  <!-- Strip unused FFmpeg filter/device/postproc DLLs (~31 MB uncompressed) from publish output & single-file bundle -->
+  <Target Name="StripUnusedFFmpegNativeLibraries"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          BeforeTargets="_ComputeFilesToBundle;GenerateSingleFileBundle">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="'%(Filename)%(Extension)' == 'avfilter-10.dll' Or '%(Filename)%(Extension)' == 'avdevice-61.dll' Or '%(Filename)%(Extension)' == 'postproc-58.dll'" />
+    </ItemGroup>
+  </Target>
 
 </Project>

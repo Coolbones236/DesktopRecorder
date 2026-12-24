@@ -1,0 +1,19 @@
+<Window x:Class="DesktopRecorder.Views.ActiveRegionBorderWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Active Capture Region"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Focusable="False"
+        IsHitTestVisible="False">
+    <Border x:Name="OutlineBorder"
+            BorderBrush="#EF4444"
+            BorderThickness="2"
+            CornerRadius="2"
+            Background="Transparent"/>
+</Window>

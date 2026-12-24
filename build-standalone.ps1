@@ -4,6 +4,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$running = Get-Process -Name "DesktopRecorder" -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "Stopping running DesktopRecorder background tray instance before updating exe..." -ForegroundColor DarkYellow
+    $running | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+}
+
 Write-Host "Building standalone self-contained DesktopRecorder.exe (win-x64)..." -ForegroundColor Cyan
 
 dotnet publish "$PSScriptRoot\src\DesktopRecorder\DesktopRecorder.csproj" `

@@ -33,6 +33,13 @@ public enum VideoQualityPreset
     Lightweight
 }
 
+public enum OutputResolutionLimit
+{
+    Native,
+    Max1080p,
+    Max720p
+}
+
 public readonly record struct PixelRect(int X, int Y, int Width, int Height)
 {
     public bool IsValid => Width >= 16 && Height >= 16;
@@ -47,6 +54,40 @@ public readonly record struct PixelRect(int X, int Y, int Width, int Height)
         if ((w & 1) != 0) w--;
         if ((h & 1) != 0) h--;
         return new PixelRect(X, Y, w, h);
+    }
+
+    public static (int OutWidth, int OutHeight) ComputeScaledDimensions(
+        int sourceWidth,
+        int sourceHeight,
+        OutputResolutionLimit limit)
+    {
+        int srcW = Math.Max(32, sourceWidth & ~1);
+        int srcH = Math.Max(32, sourceHeight & ~1);
+
+        (int maxW, int maxH) = limit switch
+        {
+            OutputResolutionLimit.Max1080p => (1920, 1080),
+            OutputResolutionLimit.Max720p => (1280, 720),
+            _ => (int.MaxValue, int.MaxValue)
+        };
+
+        // Allow portrait or landscape monitors without over-shrinking
+        int srcLong = Math.Max(srcW, srcH);
+        int srcShort = Math.Min(srcW, srcH);
+        int limitLong = Math.Max(maxW, maxH);
+        int limitShort = Math.Min(maxW, maxH);
+
+        if (srcLong <= limitLong && srcShort <= limitShort)
+        {
+            return (srcW, srcH);
+        }
+
+        double scale = Math.Min((double)limitLong / srcLong, (double)limitShort / srcShort);
+        int outW = Math.Max(32, (int)Math.Round(srcW * scale));
+        int outH = Math.Max(32, (int)Math.Round(srcH * scale));
+        if ((outW & 1) != 0) outW--;
+        if ((outH & 1) != 0) outH--;
+        return (outW, outH);
     }
 
     public override string ToString() => $"{Width}×{Height} at ({X}, {Y})";
@@ -91,8 +132,10 @@ public sealed class RecordingSettings
 
     public VideoEncoderChoice VideoEncoder { get; set; } = VideoEncoderChoice.CpuX264;
     public VideoQualityPreset Quality { get; set; } = VideoQualityPreset.Balanced;
+    public OutputResolutionLimit ResolutionLimit { get; set; } = OutputResolutionLimit.Native;
     public int FrameRate { get; set; } = 30;
     public bool CaptureCursor { get; set; } = true;
+    public bool HighlightMouseClicks { get; set; } = false;
 
     public bool RecordSystemAudio { get; set; } = true;
     public string? SystemAudioDeviceId { get; set; }
@@ -101,10 +144,14 @@ public sealed class RecordingSettings
     public bool RecordMicrophone { get; set; } = true;
     public string? MicrophoneDeviceId { get; set; }
     public float MicrophoneVolume { get; set; } = 1.0f;
+    public bool SeparateAudioTracksInMkv { get; set; } = false;
 
     public string OutputDirectory { get; set; } = GetDefaultOutputDirectory();
     public bool MinimizeToTrayOnClose { get; set; } = true;
     public bool MinimizeToTrayOnRecord { get; set; } = false;
+    public bool ExcludeRecorderFromCapture { get; set; } = true;
+    public bool ShowRegionBorderOverlay { get; set; } = true;
+    public bool CountdownBeforeRecord { get; set; } = false;
 
     public string StartStopHotkey { get; set; } = "F9";
     public string PauseResumeHotkey { get; set; } = "F10";
@@ -149,6 +196,14 @@ public sealed class RecordingSettings
                     loaded.FrameRate = Math.Clamp(loaded.FrameRate, 10, 60);
                     loaded.SystemAudioVolume = Math.Clamp(loaded.SystemAudioVolume, 0f, 2f);
                     loaded.MicrophoneVolume = Math.Clamp(loaded.MicrophoneVolume, 0f, 2f);
+                    if (string.IsNullOrWhiteSpace(loaded.StartStopHotkey))
+                    {
+                        loaded.StartStopHotkey = "F9";
+                    }
+                    if (string.IsNullOrWhiteSpace(loaded.PauseResumeHotkey))
+                    {
+                        loaded.PauseResumeHotkey = "F10";
+                    }
                     return loaded;
                 }
             }

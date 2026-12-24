@@ -9,9 +9,145 @@ using Sdcb.FFmpeg.Utils;
 namespace DesktopRecorder.Encoding;
 
 /// <summary>
-/// Streams BGRA32 desktop frames and mixed 48 kHz stereo audio into a crash-resilient Matroska (.mkv) container.
-/// Defaults to CPU multi-core libx264 for 100% reliability on Ryzen AI 9 integrated graphics, with automatic
-/// fallback if an optional hardware encoder fails to initialize on the target GPU driver.
+/// Encapsulates a single AAC/MP3 audio stream inside a Matroska (.mkv) container,
+/// allowing multi-track MKV recording (Track 1: Mixed, Track 2: Desktop Only, Track 3: Microphone Only).
+/// </summary>
+internal sealed class MkvAudioTrackEncoder : IDisposable
+{
+    private readonly FormatContext _formatContext;
+    private readonly object _muxLock;
+    private readonly Func<bool> _isFinalized;
+
+    private readonly CodecContext _codecContext;
+    private readonly MediaStream _stream;
+    private readonly Frame _frame;
+    private readonly Packet _packet;
+    private readonly AVSampleFormat _sampleFormat;
+    private readonly int _frameSize;
+    private readonly StereoFloatFifo _fifo = new();
+    private readonly float[] _popLeft;
+    private readonly float[] _popRight;
+    private long _nextPts;
+
+    public MkvAudioTrackEncoder(
+        FormatContext formatContext,
+        Codec audioCodec,
+        string trackTitle,
+        bool isDefaultTrack,
+        int bitrate,
+        bool globalHeader,
+        object muxLock,
+        Func<bool> isFinalized)
+    {
+        _formatContext = formatContext;
+        _muxLock = muxLock;
+        _isFinalized = isFinalized;
+
+        _stream = formatContext.NewStream(audioCodec);
+        _sampleFormat = AudioFramePacker.ChooseBestSampleFormat(audioCodec);
+
+        _codecContext = new CodecContext(audioCodec)
+        {
+            SampleRate = AudioCaptureMixer.OutputSampleRate,
+            ChLayout = AudioFramePacker.CreateStereoLayout(),
+            SampleFormat = _sampleFormat,
+            BitRate = bitrate,
+            TimeBase = new AVRational(1, AudioCaptureMixer.OutputSampleRate)
+        };
+
+        if (globalHeader)
+        {
+            _codecContext.Flags |= AV_CODEC_FLAG.GlobalHeader;
+        }
+
+        _codecContext.Open(audioCodec);
+        _stream.Codecpar!.CopyFrom(_codecContext);
+        _stream.TimeBase = _codecContext.TimeBase;
+        _stream.Disposition = isDefaultTrack ? ffmpeg.AV_DISPOSITION_DEFAULT : 0;
+        _stream.Metadata["title"] = trackTitle;
+
+        _frameSize = _codecContext.FrameSize > 0 ? _codecContext.FrameSize : 1024;
+        _popLeft = new float[_frameSize];
+        _popRight = new float[_frameSize];
+
+        _frame = new Frame
+        {
+            Format = (int)_sampleFormat,
+            SampleRate = AudioCaptureMixer.OutputSampleRate,
+            ChLayout = _codecContext.ChLayout,
+            NbSamples = _frameSize
+        };
+        _frame.EnsureBuffer();
+        _packet = new Packet();
+    }
+
+    public void PushSamples(ReadOnlySpan<float> interleavedStereo, int frameCount)
+    {
+        _fifo.PushInterleaved(interleavedStereo, frameCount);
+        while (_fifo.TryPopFrames(_frameSize, _popLeft, _popRight))
+        {
+            EncodeChunk(_popLeft, _popRight, _frameSize);
+        }
+    }
+
+    public void Flush()
+    {
+        int tail = _fifo.DrainRemaining(_popLeft, _popRight);
+        if (tail > 0)
+        {
+            EncodeChunk(_popLeft, _popRight, tail);
+        }
+
+        _codecContext.SendFrame(null);
+        DrainPackets();
+    }
+
+    private void EncodeChunk(ReadOnlySpan<float> left, ReadOnlySpan<float> right, int count)
+    {
+        AudioFramePacker.PackStereoSamples(left, right, count, _frame, _sampleFormat);
+        _frame.Pts = _nextPts;
+        _nextPts += count;
+
+        _codecContext.SendFrame(_frame);
+        DrainPackets();
+    }
+
+    private void DrainPackets()
+    {
+        while (true)
+        {
+            CodecResult res = _codecContext.ReceivePacket(_packet);
+            if (res == CodecResult.Again || res == CodecResult.EOF)
+            {
+                break;
+            }
+
+            _packet.StreamIndex = _stream.Index;
+            _packet.RescaleTimestamp(_codecContext.TimeBase, _stream.TimeBase);
+
+            lock (_muxLock)
+            {
+                if (!_isFinalized())
+                {
+                    _formatContext.InterleavedWritePacket(_packet);
+                }
+            }
+
+            _packet.Unref();
+        }
+    }
+
+    public void Dispose()
+    {
+        try { _packet.Free(); } catch { }
+        try { _frame.Free(); } catch { }
+        try { _codecContext.Free(); } catch { }
+    }
+}
+
+/// <summary>
+/// Streams BGRA32 desktop frames and 1 or 3 stereo audio tracks into a crash-resilient Matroska (.mkv) container.
+/// Supports on-the-fly resolution downscaling (e.g., 2.8K/4K -> 1080p/720p) via swscale and multi-track audio.
 /// </summary>
 public sealed unsafe class MkvMediaWriter : IDisposable
 {
@@ -27,42 +163,41 @@ public sealed unsafe class MkvMediaWriter : IDisposable
     private readonly Frame _yuvFrame;
     private readonly Packet _videoPacket;
 
-    private readonly CodecContext _audioCodecContext;
-    private readonly MediaStream _audioStream;
-    private readonly Frame _audioFrame;
-    private readonly Packet _audioPacket;
-    private readonly AVSampleFormat _audioSampleFormat;
-    private readonly int _audioFrameSize;
-    private readonly StereoFloatFifo _audioFifo = new();
-    private readonly float[] _popLeft;
-    private readonly float[] _popRight;
+    private readonly MkvAudioTrackEncoder _mixedAudioTrack;
+    private readonly MkvAudioTrackEncoder? _desktopOnlyAudioTrack;
+    private readonly MkvAudioTrackEncoder? _micOnlyAudioTrack;
 
     private long _nextVideoPts;
-    private long _nextAudioPts;
     private bool _hasConvertedFrame;
     private bool _headerWritten;
     private bool _finalized;
     private bool _disposed;
 
     public string OutputPath { get; }
+    public int SourceWidth { get; }
+    public int SourceHeight { get; }
     public int Width { get; }
     public int Height { get; }
     public int FrameRate { get; }
+    public int AudioTrackCount { get; }
     public string ActiveVideoEncoderName { get; }
     public string? FallbackNotice { get; }
     public long EncodedVideoFrames => Interlocked.Read(ref _nextVideoPts);
 
     public MkvMediaWriter(
         string outputPath,
-        int width,
-        int height,
+        int sourceWidth,
+        int sourceHeight,
         int frameRate,
         VideoEncoderChoice encoderChoice,
-        VideoQualityPreset quality)
+        VideoQualityPreset quality,
+        OutputResolutionLimit resolutionLimit = OutputResolutionLimit.Native,
+        bool separateAudioTracks = false)
     {
         OutputPath = outputPath;
-        Width = (width & ~1);
-        Height = (height & ~1);
+        SourceWidth = Math.Max(32, sourceWidth & ~1);
+        SourceHeight = Math.Max(32, sourceHeight & ~1);
+        (Width, Height) = PixelRect.ComputeScaledDimensions(SourceWidth, SourceHeight, resolutionLimit);
         FrameRate = Math.Clamp(frameRate, 10, 60);
 
         string? dir = Path.GetDirectoryName(outputPath);
@@ -84,14 +219,18 @@ public sealed unsafe class MkvMediaWriter : IDisposable
         _videoStream.AvgFrameRate = _videoCodecContext.Framerate;
         _videoStream.RFrameRate = _videoCodecContext.Framerate;
 
+        SWS scaleAlgo = (SourceWidth == Width && SourceHeight == Height)
+            ? SWS.FastBilinear
+            : SWS.Bilinear;
+
         _pixelConverter = new PixelConverter(
-            Width,
-            Height,
+            SourceWidth,
+            SourceHeight,
             AVPixelFormat.Bgra,
             Width,
             Height,
             _videoCodecContext.PixelFormat,
-            SWS.FastBilinear);
+            scaleAlgo);
 
         _yuvFrame = new Frame
         {
@@ -100,15 +239,14 @@ public sealed unsafe class MkvMediaWriter : IDisposable
             Format = (int)_videoCodecContext.PixelFormat
         };
         _yuvFrame.EnsureBuffer();
+        InitializeYuvFrameToBlack(_yuvFrame, _videoCodecContext.PixelFormat, Width, Height);
         _videoPacket = new Packet();
 
-        // 2. Initialize Audio Encoder (AAC 48 kHz Stereo inside MKV)
+        // 2. Initialize Audio Track(s) (AAC 48 kHz Stereo inside MKV)
         Codec audioCodec = Codec.FindEncoderByName("aac")
             ?? Codec.FindEncoderByName("libmp3lame")
             ?? throw new InvalidOperationException("No compatible MKV audio encoder found.");
 
-        _audioStream = _formatContext.NewStream(audioCodec);
-        _audioSampleFormat = AudioFramePacker.ChooseBestSampleFormat(audioCodec);
         int audioBitrate = quality switch
         {
             VideoQualityPreset.High => 256_000,
@@ -116,43 +254,79 @@ public sealed unsafe class MkvMediaWriter : IDisposable
             _ => 128_000
         };
 
-        _audioCodecContext = new CodecContext(audioCodec)
-        {
-            SampleRate = AudioCaptureMixer.OutputSampleRate,
-            ChLayout = AudioFramePacker.CreateStereoLayout(),
-            SampleFormat = _audioSampleFormat,
-            BitRate = audioBitrate,
-            TimeBase = new AVRational(1, AudioCaptureMixer.OutputSampleRate)
-        };
+        _mixedAudioTrack = new MkvAudioTrackEncoder(
+            _formatContext,
+            audioCodec,
+            "Mixed Audio (Desktop + Mic)",
+            isDefaultTrack: true,
+            audioBitrate,
+            globalHeader,
+            _muxLock,
+            () => _finalized);
 
-        if (globalHeader)
+        if (separateAudioTracks)
         {
-            _audioCodecContext.Flags |= AV_CODEC_FLAG.GlobalHeader;
+            _desktopOnlyAudioTrack = new MkvAudioTrackEncoder(
+                _formatContext,
+                audioCodec,
+                "Desktop Audio Only",
+                isDefaultTrack: false,
+                audioBitrate,
+                globalHeader,
+                _muxLock,
+                () => _finalized);
+
+            _micOnlyAudioTrack = new MkvAudioTrackEncoder(
+                _formatContext,
+                audioCodec,
+                "Microphone Only",
+                isDefaultTrack: false,
+                audioBitrate,
+                globalHeader,
+                _muxLock,
+                () => _finalized);
+
+            AudioTrackCount = 3;
         }
-
-        _audioCodecContext.Open(audioCodec);
-        _audioStream.Codecpar!.CopyFrom(_audioCodecContext);
-        _audioStream.TimeBase = _audioCodecContext.TimeBase;
-
-        _audioFrameSize = _audioCodecContext.FrameSize > 0 ? _audioCodecContext.FrameSize : 1024;
-        _popLeft = new float[_audioFrameSize];
-        _popRight = new float[_audioFrameSize];
-
-        _audioFrame = new Frame
+        else
         {
-            Format = (int)_audioSampleFormat,
-            SampleRate = AudioCaptureMixer.OutputSampleRate,
-            ChLayout = _audioCodecContext.ChLayout,
-            NbSamples = _audioFrameSize
-        };
-        _audioFrame.EnsureBuffer();
-        _audioPacket = new Packet();
+            AudioTrackCount = 1;
+        }
 
         // 3. Open output file and write Matroska header
         _ioContext = IOContext.Open(outputPath, AVIO_FLAG.Write);
         _formatContext.Pb = _ioContext;
         _formatContext.WriteHeader();
         _headerWritten = true;
+    }
+
+    /// <summary>
+    /// Initializes YUV planes to neutral black (Y=16, U/V=128) rather than raw zero (Y=0, U=0, V=0 which renders bright green).
+    /// </summary>
+    private static void InitializeYuvFrameToBlack(Frame frame, AVPixelFormat pixFmt, int width, int height)
+    {
+        frame.MakeWritable();
+
+        if (pixFmt == AVPixelFormat.Yuv420p)
+        {
+            FillPlane((byte*)frame.Data[0], frame.Linesize[0], height, 16);
+            FillPlane((byte*)frame.Data[1], frame.Linesize[1], height / 2, 128);
+            FillPlane((byte*)frame.Data[2], frame.Linesize[2], height / 2, 128);
+        }
+        else if (pixFmt == AVPixelFormat.Nv12)
+        {
+            FillPlane((byte*)frame.Data[0], frame.Linesize[0], height, 16);
+            FillPlane((byte*)frame.Data[1], frame.Linesize[1], height / 2, 128);
+        }
+    }
+
+    private static void FillPlane(byte* ptr, int stride, int rows, byte value)
+    {
+        if (ptr == null || stride <= 0 || rows <= 0)
+        {
+            return;
+        }
+        new Span<byte>(ptr, stride * rows).Fill(value);
     }
 
     private static (CodecContext Context, Codec Codec, string ActiveName, string? FallbackNotice) OpenVideoEncoderWithFallback(
@@ -245,7 +419,6 @@ public sealed unsafe class MkvMediaWriter : IDisposable
         }
         else
         {
-            // Hardware encoders (h264_mf, h264_amf) use target bitrate
             ctx.BitRate = quality switch
             {
                 VideoQualityPreset.High => 12_000_000,
@@ -281,7 +454,7 @@ public sealed unsafe class MkvMediaWriter : IDisposable
     }
 
     /// <summary>
-    /// Converts a BGRA32 buffer into YUV and encodes one (or more catch-up) constant-frame-rate video frames.
+    /// Converts a SourceWidth × SourceHeight BGRA32 buffer into Width × Height YUV and encodes one or more constant-frame-rate video frames.
     /// </summary>
     public void WriteVideoFrameBgra(nint bgraPtr, int bgraStride, int repeatCount = 1)
     {
@@ -299,7 +472,15 @@ public sealed unsafe class MkvMediaWriter : IDisposable
             int_array8 srcLinesize = default;
             srcLinesize[0] = bgraStride;
 
-            _pixelConverter.Convert(srcData, srcLinesize, 0, _yuvFrame.Data, _yuvFrame.Linesize, Height);
+            // NOTE: Sdcb.FFmpeg PixelConverter.Convert takes (srcSlice, srcStride, srcSliceH, dst, dstStride, srcSliceY = 0)
+            _pixelConverter.Convert(
+                srcData,
+                srcLinesize,
+                SourceHeight,
+                _yuvFrame.Data,
+                _yuvFrame.Linesize,
+                0);
+
             _hasConvertedFrame = true;
 
             int count = Math.Clamp(repeatCount, 1, 6);
@@ -355,7 +536,11 @@ public sealed unsafe class MkvMediaWriter : IDisposable
         }
     }
 
-    public void WriteAudioSamples(ReadOnlySpan<float> interleavedStereo, int frameCount)
+    public void WriteAudioSamples(
+        ReadOnlySpan<float> mixedInterleaved,
+        int frameCount,
+        ReadOnlySpan<float> desktopOnlyInterleaved = default,
+        ReadOnlySpan<float> micOnlyInterleaved = default)
     {
         lock (_audioLock)
         {
@@ -364,46 +549,17 @@ public sealed unsafe class MkvMediaWriter : IDisposable
                 return;
             }
 
-            _audioFifo.PushInterleaved(interleavedStereo, frameCount);
-            while (_audioFifo.TryPopFrames(_audioFrameSize, _popLeft, _popRight))
+            _mixedAudioTrack.PushSamples(mixedInterleaved, frameCount);
+
+            if (_desktopOnlyAudioTrack is not null && !desktopOnlyInterleaved.IsEmpty)
             {
-                EncodeAudioChunk(_popLeft, _popRight, _audioFrameSize);
-            }
-        }
-    }
-
-    private void EncodeAudioChunk(ReadOnlySpan<float> left, ReadOnlySpan<float> right, int count)
-    {
-        AudioFramePacker.PackStereoSamples(left, right, count, _audioFrame, _audioSampleFormat);
-        _audioFrame.Pts = _nextAudioPts;
-        _nextAudioPts += count;
-
-        _audioCodecContext.SendFrame(_audioFrame);
-        DrainAudioPackets();
-    }
-
-    private void DrainAudioPackets()
-    {
-        while (true)
-        {
-            CodecResult res = _audioCodecContext.ReceivePacket(_audioPacket);
-            if (res == CodecResult.Again || res == CodecResult.EOF)
-            {
-                break;
+                _desktopOnlyAudioTrack.PushSamples(desktopOnlyInterleaved, frameCount);
             }
 
-            _audioPacket.StreamIndex = _audioStream.Index;
-            _audioPacket.RescaleTimestamp(_audioCodecContext.TimeBase, _audioStream.TimeBase);
-
-            lock (_muxLock)
+            if (_micOnlyAudioTrack is not null && !micOnlyInterleaved.IsEmpty)
             {
-                if (!_finalized)
-                {
-                    _formatContext.InterleavedWritePacket(_audioPacket);
-                }
+                _micOnlyAudioTrack.PushSamples(micOnlyInterleaved, frameCount);
             }
-
-            _audioPacket.Unref();
         }
     }
 
@@ -422,17 +578,10 @@ public sealed unsafe class MkvMediaWriter : IDisposable
                 {
                     if (_headerWritten)
                     {
-                        // Flush remaining audio samples
-                        int tail = _audioFifo.DrainRemaining(_popLeft, _popRight);
-                        if (tail > 0)
-                        {
-                            EncodeAudioChunk(_popLeft, _popRight, tail);
-                        }
+                        _mixedAudioTrack.Flush();
+                        _desktopOnlyAudioTrack?.Flush();
+                        _micOnlyAudioTrack?.Flush();
 
-                        _audioCodecContext.SendFrame(null);
-                        DrainAudioPackets();
-
-                        // Flush remaining video frames
                         _videoCodecContext.SendFrame(null);
                         DrainVideoPackets();
 
@@ -479,9 +628,9 @@ public sealed unsafe class MkvMediaWriter : IDisposable
         try { _pixelConverter.Free(); } catch { }
         try { _videoCodecContext.Free(); } catch { }
 
-        try { _audioPacket.Free(); } catch { }
-        try { _audioFrame.Free(); } catch { }
-        try { _audioCodecContext.Free(); } catch { }
+        _mixedAudioTrack.Dispose();
+        _desktopOnlyAudioTrack?.Dispose();
+        _micOnlyAudioTrack?.Dispose();
 
         try { _formatContext.Free(); } catch { }
     }

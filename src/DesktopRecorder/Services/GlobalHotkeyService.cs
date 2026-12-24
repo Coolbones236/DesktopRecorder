@@ -15,22 +15,6 @@ public sealed class GlobalHotkeyService : IDisposable
     private bool _pauseResumeRegistered;
     private bool _disposed;
 
-    public static IReadOnlyList<string> AvailableStartStopHotkeys { get; } =
-    [
-        "F9",
-        "F8",
-        "Ctrl+Alt+R",
-        "Ctrl+Shift+R"
-    ];
-
-    public static IReadOnlyList<string> AvailablePauseResumeHotkeys { get; } =
-    [
-        "F10",
-        "F7",
-        "Ctrl+Alt+P",
-        "Ctrl+Shift+P"
-    ];
-
     public event Action? StartStopPressed;
     public event Action? PauseResumePressed;
 
@@ -70,6 +54,41 @@ public sealed class GlobalHotkeyService : IDisposable
         }
 
         return (_startStopRegistered, _pauseResumeRegistered);
+    }
+
+    /// <summary>
+    /// Formats a live keyboard press into a normalized shortcut string (e.g. "F9", "Ctrl+Shift+R"),
+    /// or returns null if only a modifier key was pressed or the unmodified alphanumeric key is unsafe globally.
+    /// </summary>
+    public static string? FormatCapturedHotkey(Key rawKey, ModifierKeys modifiers)
+    {
+        if (rawKey is Key.LeftCtrl or Key.RightCtrl
+            or Key.LeftAlt or Key.RightAlt
+            or Key.LeftShift or Key.RightShift
+            or Key.LWin or Key.RWin
+            or Key.System or Key.None)
+        {
+            return null;
+        }
+
+        bool isFunctionOrNavigationKey =
+            (rawKey >= Key.F1 && rawKey <= Key.F24)
+            || rawKey is Key.Pause or Key.Scroll or Key.Insert or Key.PrintScreen;
+
+        // Require at least Ctrl or Alt on normal letter/digit keys so typing isn't hijacked globally
+        bool hasCtrlOrAlt = (modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0;
+        if (!isFunctionOrNavigationKey && !hasCtrlOrAlt)
+        {
+            return null;
+        }
+
+        var parts = new List<string>(4);
+        if ((modifiers & ModifierKeys.Control) != 0) parts.Add("Ctrl");
+        if ((modifiers & ModifierKeys.Alt) != 0) parts.Add("Alt");
+        if ((modifiers & ModifierKeys.Shift) != 0) parts.Add("Shift");
+        parts.Add(rawKey.ToString());
+
+        return string.Join("+", parts);
     }
 
     public static bool TryParseHotkey(string? spec, out uint modifiers, out uint virtualKey)
