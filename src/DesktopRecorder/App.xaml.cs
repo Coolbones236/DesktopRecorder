@@ -12,8 +12,8 @@ public partial class App : Application
         if (!createdNew)
         {
             MessageBox.Show(
-                "LiteCapture Desktop Recorder is already running (check your Windows System Tray near the clock).",
-                "LiteCapture Already Running",
+                "Obinyx LiteCapture is already running (check your Windows System Tray near the clock).",
+                "Obinyx LiteCapture Already Running",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
             Shutdown();

@@ -38,9 +38,9 @@ public sealed class TrayIconService : IDisposable
 
     public TrayIconService()
     {
-        _idleIcon = CreateBadgeIcon(Color.FromArgb(15, 23, 42), Color.FromArgb(56, 189, 248), BadgeGlyph.IdleRing);
-        _recordingIcon = CreateBadgeIcon(Color.FromArgb(69, 10, 10), Color.FromArgb(239, 68, 68), BadgeGlyph.RecordDot);
-        _pausedIcon = CreateBadgeIcon(Color.FromArgb(69, 26, 3), Color.FromArgb(245, 158, 11), BadgeGlyph.PauseBars);
+        _idleIcon = CreateBadgeIcon(Color.FromArgb(20, 17, 21), Color.FromArgb(138, 104, 216), BadgeGlyph.IdleRing);
+        _recordingIcon = CreateBadgeIcon(Color.FromArgb(48, 16, 20), Color.FromArgb(248, 113, 113), BadgeGlyph.RecordDot);
+        _pausedIcon = CreateBadgeIcon(Color.FromArgb(54, 30, 8), Color.FromArgb(245, 158, 11), BadgeGlyph.PauseBars);
 
         var menu = new Forms.ContextMenuStrip();
         _showHideItem = new Forms.ToolStripMenuItem("Open Recorder Window", null, (_, _) => ShowWindowRequested?.Invoke())
@@ -53,7 +53,7 @@ public sealed class TrayIconService : IDisposable
             Enabled = false
         };
         _openFolderItem = new Forms.ToolStripMenuItem("Open Recordings Folder", null, (_, _) => OpenOutputFolderRequested?.Invoke());
-        _exitItem = new Forms.ToolStripMenuItem("Exit Desktop Recorder", null, (_, _) => ExitApplicationRequested?.Invoke());
+        _exitItem = new Forms.ToolStripMenuItem("Exit Obinyx LiteCapture", null, (_, _) => ExitApplicationRequested?.Invoke());
 
         menu.Items.Add(_showHideItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -67,7 +67,7 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon = new Forms.NotifyIcon
         {
             Icon = _idleIcon,
-            Text = "LiteCapture Desktop Recorder — Ready",
+            Text = "Obinyx LiteCapture — Ready",
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -95,7 +95,7 @@ public sealed class TrayIconService : IDisposable
         {
             case RecorderState.Recording:
                 _notifyIcon.Icon = _recordingIcon;
-                _notifyIcon.Text = TruncateTooltip($"Recording ({timeText}) — LiteCapture");
+                _notifyIcon.Text = TruncateTooltip($"Recording ({timeText}) — Obinyx LiteCapture");
                 _startStopItem.Text = "Stop && Save Recording";
                 _startStopItem.Enabled = true;
                 _pauseResumeItem.Text = "Pause Recording";
@@ -104,7 +104,7 @@ public sealed class TrayIconService : IDisposable
 
             case RecorderState.Paused:
                 _notifyIcon.Icon = _pausedIcon;
-                _notifyIcon.Text = TruncateTooltip($"Paused ({timeText}) — LiteCapture");
+                _notifyIcon.Text = TruncateTooltip($"Paused ({timeText}) — Obinyx LiteCapture");
                 _startStopItem.Text = "Stop && Save Recording";
                 _startStopItem.Enabled = true;
                 _pauseResumeItem.Text = "Resume Recording";
@@ -113,7 +113,7 @@ public sealed class TrayIconService : IDisposable
 
             case RecorderState.Stopping:
                 _notifyIcon.Icon = _idleIcon;
-                _notifyIcon.Text = "Saving recording...";
+                _notifyIcon.Text = "Saving recording — Obinyx LiteCapture";
                 _startStopItem.Enabled = false;
                 _pauseResumeItem.Enabled = false;
                 break;
@@ -121,7 +121,7 @@ public sealed class TrayIconService : IDisposable
             case RecorderState.Idle:
             default:
                 _notifyIcon.Icon = _idleIcon;
-                _notifyIcon.Text = "LiteCapture Desktop Recorder — Ready";
+                _notifyIcon.Text = "Obinyx LiteCapture — Ready";
                 _startStopItem.Text = "Start Recording";
                 _startStopItem.Enabled = true;
                 _pauseResumeItem.Text = "Pause Recording";
@@ -140,8 +140,8 @@ public sealed class TrayIconService : IDisposable
 
         _notifyIcon.ShowBalloonTip(
             2500,
-            "Running in Background",
-            $"LiteCapture is still active in the system tray. Press {startStopKey} anytime to start or stop recording.",
+            "Obinyx LiteCapture — Running in Background",
+            $"LiteCapture is active in the system tray. Press {startStopKey} anytime to start or stop recording.",
             Forms.ToolTipIcon.Info);
     }
 

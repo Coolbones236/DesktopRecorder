@@ -321,24 +321,24 @@ public partial class MainWindow : Window
                 StartStopButton.IsEnabled = false;
                 PauseResumeButton.IsEnabled = false;
 
-                StatusBadgeBorder.Background = new SolidColorBrush(Color.FromRgb(30, 41, 59));
+                StatusBadgeBorder.Background = new SolidColorBrush(Color.FromRgb(47, 24, 71));
                 StatusBadgeText.Text = "SAVING...";
-                StatusBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(125, 211, 252));
+                StatusBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(196, 181, 253));
                 SetConfigurationControlsEnabled(false);
                 break;
 
             default:
                 StartStopButton.Content = $"●  Start Recording ({hkStart})";
-                StartStopButton.Background = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+                StartStopButton.Background = new SolidColorBrush(Color.FromRgb(116, 79, 198)); // Obinyx Amethyst Spark (#744FC6)
                 StartStopButton.IsEnabled = true;
                 PauseResumeButton.Content = $"❚❚  Pause ({hkPause})";
                 PauseResumeButton.IsEnabled = false;
 
-                StatusBadgeBorder.Background = new SolidColorBrush(Color.FromRgb(30, 41, 59));
+                StatusBadgeBorder.Background = new SolidColorBrush(Color.FromRgb(20, 17, 21));
                 StatusBadgeText.Text = _vm.IsAudioPreviewActive ? "AUDIO TEST" : "READY";
                 StatusBadgeText.Foreground = _vm.IsAudioPreviewActive
                     ? new SolidColorBrush(Color.FromRgb(74, 222, 128))
-                    : new SolidColorBrush(Color.FromRgb(148, 163, 184));
+                    : new SolidColorBrush(Color.FromRgb(125, 152, 161));
 
                 ActiveSpecText.Text = _vm.Settings.OutputMode switch
                 {

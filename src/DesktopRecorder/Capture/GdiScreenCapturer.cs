@@ -388,11 +388,11 @@ public sealed class GdiScreenCapturer : IDisposable
         {
             if (leftDown && !_wasLeftDown)
             {
-                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 56, g: 189, b: 248);
+                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 138, g: 104, b: 216); // Obinyx Amethyst Hover (#8A68D8)
             }
             if (rightDown && !_wasRightDown)
             {
-                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 245, g: 158, b: 11);
+                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 245, g: 158, b: 11); // Obinyx Warning Amber (#F59E0B)
             }
         }
 
@@ -406,9 +406,9 @@ public sealed class GdiScreenCapturer : IDisposable
         {
             int cx = destX + (int)Math.Round((cursorPt.X - sourceRect.X) * scaleX);
             int cy = destY + (int)Math.Round((cursorPt.Y - sourceRect.Y) * scaleY);
-            byte hr = leftDown ? (byte)56 : (byte)245;
-            byte hg = leftDown ? (byte)189 : (byte)158;
-            byte hb = leftDown ? (byte)248 : (byte)11;
+            byte hr = leftDown ? (byte)138 : (byte)245;
+            byte hg = leftDown ? (byte)104 : (byte)158;
+            byte hb = leftDown ? (byte)216 : (byte)11;
             DrawAlphaCircleFilled(cx, cy, radius: 10f, hr, hg, hb, alpha: 75);
         }
 

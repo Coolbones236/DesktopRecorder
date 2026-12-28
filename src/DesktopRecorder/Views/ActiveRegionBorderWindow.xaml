@@ -12,7 +12,7 @@
         Focusable="False"
         IsHitTestVisible="False">
     <Border x:Name="OutlineBorder"
-            BorderBrush="#EF4444"
+            BorderBrush="#8A68D8"
             BorderThickness="2"
             CornerRadius="2"
             Background="Transparent"/>

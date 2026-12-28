@@ -1,11 +1,11 @@
 <Window x:Class="DesktopRecorder.Views.RegionPickerWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Select Recording Region"
+        Title="Obinyx LiteCapture — Select Recording Region"
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="True"
-        Background="#55020617"
+        Background="#66141115"
         Topmost="True"
         ShowInTaskbar="False"
         Cursor="Cross"
@@ -15,45 +15,51 @@
         MouseLeftButtonUp="Window_MouseLeftButtonUp"
         MouseRightButtonDown="Window_MouseRightButtonDown">
     <Canvas x:Name="OverlayCanvas" ClipToBounds="True">
-        <!-- Top center instruction banner -->
+        <!-- Top-left instruction banner (Obinyx Obsidian & Amethyst) -->
         <Border Canvas.Left="28" Canvas.Top="28"
-                Background="#E60F172A"
-                BorderBrush="#38BDF8"
-                BorderThickness="1"
-                CornerRadius="8"
+                Background="#F0141115"
+                BorderBrush="#744FC6"
+                BorderThickness="1.5"
+                CornerRadius="10"
                 Padding="16,10"
                 IsHitTestVisible="False">
             <StackPanel>
+                <TextBlock Text="OBINYX LITECAPTURE // REGION SELECTOR"
+                           FontFamily="Consolas"
+                           Foreground="#8A68D8"
+                           FontSize="10.5"
+                           FontWeight="Bold"
+                           Margin="0,0,0,3"/>
                 <TextBlock Text="Click and drag to select recording region"
-                           Foreground="#F8FAFC"
+                           Foreground="#F4F5F7"
                            FontSize="14"
                            FontWeight="SemiBold"/>
                 <TextBlock Text="Press Esc or Right-Click to cancel • Dimensions auto-align for H.264"
-                           Foreground="#94A3B8"
+                           Foreground="#7D98A1"
                            FontSize="12"
                            Margin="0,2,0,0"/>
             </StackPanel>
         </Border>
 
-        <!-- Active selection box -->
+        <!-- Active Amethyst selection box -->
         <Border x:Name="SelectionBorder"
                 Visibility="Collapsed"
-                BorderBrush="#38BDF8"
+                BorderBrush="#8A68D8"
                 BorderThickness="2"
-                Background="#2238BDF8"
+                Background="#24744FC6"
                 IsHitTestVisible="False"/>
 
         <!-- Live pixel dimension badge -->
         <Border x:Name="DimensionBadge"
                 Visibility="Collapsed"
-                Background="#F20F172A"
-                BorderBrush="#38BDF8"
+                Background="#F2141115"
+                BorderBrush="#8A68D8"
                 BorderThickness="1"
                 CornerRadius="6"
                 Padding="10,4"
                 IsHitTestVisible="False">
             <TextBlock x:Name="DimensionText"
-                       Foreground="#38BDF8"
+                       Foreground="#C4B5FD"
                        FontFamily="Consolas"
                        FontSize="13"
                        FontWeight="Bold"

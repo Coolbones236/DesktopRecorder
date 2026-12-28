@@ -65,6 +65,6 @@ public partial class ActiveRegionBorderWindow : Window
     {
         OutlineBorder.BorderBrush = paused
             ? new SolidColorBrush(Color.FromRgb(245, 158, 11))
-            : new SolidColorBrush(Color.FromRgb(239, 68, 68));
+            : new SolidColorBrush(Color.FromRgb(138, 104, 216)); // Obinyx Amethyst Hover (#8A68D8)
     }
 }

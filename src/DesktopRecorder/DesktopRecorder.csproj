@@ -11,8 +11,11 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>DesktopRecorder</AssemblyName>
-    <Product>LiteCapture Desktop Recorder</Product>
-    <Version>1.1.0</Version>
+    <Product>Obinyx LiteCapture</Product>
+    <Company>Obinyx Labs</Company>
+    <Authors>Obinyx Labs</Authors>
+    <Copyright>Copyright © Obinyx Labs</Copyright>
+    <Version>1.2.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
