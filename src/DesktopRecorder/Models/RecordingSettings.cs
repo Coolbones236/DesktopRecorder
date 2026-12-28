@@ -136,6 +136,7 @@ public sealed class RecordingSettings
     public int FrameRate { get; set; } = 30;
     public bool CaptureCursor { get; set; } = true;
     public bool HighlightMouseClicks { get; set; } = false;
+    public bool IsolateWindowCapture { get; set; } = true;
 
     public bool RecordSystemAudio { get; set; } = true;
     public string? SystemAudioDeviceId { get; set; }

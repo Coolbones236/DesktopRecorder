@@ -43,8 +43,11 @@ Copy `publish\DesktopRecorder.exe` to your Ryzen AI 9 laptop and launch it direc
 Requires the [.NET 9+ SDK](https://dotnet.microsoft.com/download) on Windows x64:
 
 ```powershell
-# Run automated test suite
+# Run all tests (including live display/audio hardware tests on interactive Windows)
 dotnet test
+
+# Run headless CI test suite only (no display or audio devices required)
+dotnet test --filter "Category!=HardwareRequired"
 
 # Run in development
 dotnet run --project src/DesktopRecorder
@@ -52,3 +55,10 @@ dotnet run --project src/DesktopRecorder
 # Build standalone single-file executable into .\publish\DesktopRecorder.exe
 .\build-standalone.ps1
 ```
+
+## License & Redistribution Notice
+
+This project is licensed under the **GNU General Public License v3.0 (`GPL-3.0-or-later`)** — see [LICENSE](./LICENSE).
+
+- **Third-Party Codec Terms:** The self-contained `DesktopRecorder.exe` bundles FFmpeg native libraries (`Sdcb.FFmpeg.runtime.windows-x64`) compiled with GPL encoders including **`libx264`** and **`libx265`**, alongside **`libmp3lame`** (LGPL) and **`NAudio`** (MIT).
+- If you distribute `DesktopRecorder.exe` binaries to third parties, you must include the `LICENSE` notice and provide access to the corresponding source code under GPLv3 terms.

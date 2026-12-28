@@ -13,10 +13,17 @@ public enum RecorderState
     Stopping
 }
 
+public sealed record RecordingStopResult(
+    bool IsSuccess,
+    bool HadFatalError,
+    string? ErrorMessage,
+    IReadOnlyList<string> SavedFiles);
+
 public sealed record RecordingStatusSnapshot(
     RecorderState State,
     TimeSpan Elapsed,
     long EncodedFrames,
+    long DroppedFrames,
     long TotalFileBytes,
     long AvailableDiskBytes,
     float SystemAudioPeak,
@@ -27,8 +34,9 @@ public sealed record RecordingStatusSnapshot(
     IReadOnlyList<string> Warnings);
 
 /// <summary>
-/// Coordinates ring-buffered parallel screen capture + encoding, desktop + microphone audio mixing
-/// (with hot-plug recovery &amp; pre-record monitoring), multi-track MKV / MP3 generation, and low-disk-space protection.
+/// Coordinates ring-buffered parallel screen capture + encoding, desktop + microphone audio mixing,
+/// multi-track MKV / MP3 generation, low-disk-space protection, and fail-safe emergency stop/finalization.
+/// Deduplicates concurrent StopAsync() / Dispose() / OS shutdown calls so an in-progress save is never corrupted.
 /// </summary>
 public sealed class RecordingSessionController : IDisposable
 {
@@ -47,6 +55,7 @@ public sealed class RecordingSessionController : IDisposable
     private CancellationTokenSource? _videoCts;
     private Thread? _captureProducerThread;
     private Thread? _encodeConsumerThread;
+    private Task<RecordingStopResult>? _activeStopTask;
     private readonly Stopwatch _sessionClock = new();
 
     private readonly List<string> _currentOutputFiles = [];
@@ -54,9 +63,13 @@ public sealed class RecordingSessionController : IDisposable
     private string _activeEncoderSummary = string.Empty;
     private string? _outputDriveRoot;
     private PixelRect? _activeCustomRegion;
+    private int _activeFrameRate = 30;
     private bool _separateAudioTracksActive;
+    private bool _windowFallbackWarningEmitted;
     private bool _lowDiskWarningEmitted;
     private int _criticalDiskStopFired;
+    private int _sessionCleanupExecuted;
+    private string? _latchedFatalError;
     private long _lastCheckedFreeDiskBytes = -1;
     private long _lastDiskCheckTick;
 
@@ -65,11 +78,16 @@ public sealed class RecordingSessionController : IDisposable
 
     public RecorderState State => _state;
     public bool IsAudioPreviewActive => _previewAudioMixer is not null;
-    public IReadOnlyList<string> LastCompletedFiles { get; private set; } = [];
+    public RecordingStopResult LastStopResult { get; private set; } = new(true, false, null, []);
 
     public event Action<RecorderState>? StateChanged;
-    public event Action<string>? ErrorOccurred;
     public event Action<string>? LowDiskAutoStopRequested;
+
+    /// <summary>
+    /// Raised when an unrecoverable capture, encoder, or audio write error forces the active recording to stop
+    /// and salvage whatever data was written so far.
+    /// </summary>
+    public event Action<RecordingStopResult>? RecordingStoppedOnFailure;
 
     public void StartAudioPreview(RecordingSettings settings)
     {
@@ -145,9 +163,14 @@ public sealed class RecordingSessionController : IDisposable
             _currentOutputFiles.Clear();
             _currentWarnings.Clear();
             _sessionClock.Reset();
+            _windowFallbackWarningEmitted = false;
             _lowDiskWarningEmitted = false;
             _criticalDiskStopFired = 0;
+            _sessionCleanupExecuted = 0;
+            _latchedFatalError = null;
+            _activeStopTask = null;
             _activeCustomRegion = null;
+            _activeFrameRate = Math.Clamp(settings.FrameRate, 10, 60);
 
             Directory.CreateDirectory(settings.OutputDirectory);
             _outputDriveRoot = Path.GetPathRoot(Path.GetFullPath(settings.OutputDirectory));
@@ -176,7 +199,14 @@ public sealed class RecordingSessionController : IDisposable
                         region,
                         settings.CaptureCursor,
                         windowHandle,
-                        settings.HighlightMouseClicks);
+                        settings.HighlightMouseClicks,
+                        settings.IsolateWindowCapture);
+
+                    if (_screenCapturer.FellBackToScreenWindowCapture && windowHandle != nint.Zero)
+                    {
+                        _windowFallbackWarningEmitted = true;
+                        AddWarningThreadSafe("Window capture is using screen-area mode; popups or overlapping windows on top may appear in the video.");
+                    }
 
                     if (settings.CaptureSource == CaptureSourceType.CustomRegion)
                     {
@@ -190,7 +220,7 @@ public sealed class RecordingSessionController : IDisposable
                         mkvPath,
                         _screenCapturer.Width,
                         _screenCapturer.Height,
-                        settings.FrameRate,
+                        _activeFrameRate,
                         settings.VideoEncoder,
                         settings.Quality,
                         settings.ResolutionLimit,
@@ -210,7 +240,13 @@ public sealed class RecordingSessionController : IDisposable
                 }
                 else
                 {
-                    _activeEncoderSummary = "MP3 Audio (48 kHz Stereo)";
+                    int kbps = settings.Quality switch
+                    {
+                        VideoQualityPreset.High => 320,
+                        VideoQualityPreset.Balanced => 192,
+                        _ => 128
+                    };
+                    _activeEncoderSummary = $"MP3 Audio ({kbps} kbps • 48 kHz Stereo)";
                 }
 
                 if (recordMp3)
@@ -230,7 +266,8 @@ public sealed class RecordingSessionController : IDisposable
                     settings.MicrophoneVolume);
 
                 _audioMixer.AudioSamplesAvailable += OnAudioSamplesAvailable;
-                _audioMixer.DeviceHotSwapped += msg => AddWarningThreadSafe(msg);
+                _audioMixer.DeviceHotSwapped += AddWarningThreadSafe;
+                _audioMixer.AudioWriteFailed += ex => TriggerEmergencyStopOnFailure($"Audio encoding/disk write failed: {ex.Message}");
                 _audioMixer.Start();
 
                 foreach (string w in _audioMixer.StartupWarnings)
@@ -250,7 +287,7 @@ public sealed class RecordingSessionController : IDisposable
                         Priority = ThreadPriority.Normal,
                         Name = "VideoEncodeConsumerThread"
                     };
-                    _captureProducerThread = new Thread(() => RunVideoCaptureProducerLoop(settings.FrameRate, _videoCts.Token))
+                    _captureProducerThread = new Thread(() => RunVideoCaptureProducerLoop(_activeFrameRate, _videoCts.Token))
                     {
                         IsBackground = true,
                         Priority = ThreadPriority.AboveNormal,
@@ -263,11 +300,29 @@ public sealed class RecordingSessionController : IDisposable
             }
             catch
             {
-                CleanupActiveResources();
+                _ = CleanupActiveResourcesAndFinalize(finalVideoPts: null);
                 SetState(RecorderState.Idle);
                 throw;
             }
         }
+    }
+
+    /// <summary>
+    /// Latches the first fatal mid-recording error and initiates an asynchronous emergency stop &amp; salvage finalization,
+    /// firing <see cref="RecordingStoppedOnFailure"/> when complete so the UI and System Tray notify the user immediately.
+    /// </summary>
+    private void TriggerEmergencyStopOnFailure(string fatalMessage)
+    {
+        if (Interlocked.CompareExchange(ref _latchedFatalError, fatalMessage, null) is not null)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            RecordingStopResult result = await StopAsync();
+            RecordingStoppedOnFailure?.Invoke(result);
+        });
     }
 
     private void AddWarningThreadSafe(string warning)
@@ -298,10 +353,7 @@ public sealed class RecordingSessionController : IDisposable
                 }
             }
         }
-        catch
-        {
-            // Network share or virtual drive without DriveInfo telemetry
-        }
+        catch { }
         return -1;
     }
 
@@ -417,12 +469,12 @@ public sealed class RecordingSessionController : IDisposable
     }
 
     /// <summary>
-    /// High-priority capture thread: grabs desktop/window/region BGRA frames on an exact CFR wall-clock schedule
-    /// into the 3-slot ring buffer without ever waiting on H.264/HEVC encoding or disk flushes.
+    /// High-priority capture thread: computes each frame's exact wall-clock PTS index and queues it into
+    /// the 3-slot ring buffer so dropped frames during system stalls never shorten video relative to audio.
     /// </summary>
     private void RunVideoCaptureProducerLoop(int fps, CancellationToken token)
     {
-        long capturedFrames = 0;
+        long lastQueuedPts = -1;
 
         try
         {
@@ -435,12 +487,11 @@ public sealed class RecordingSessionController : IDisposable
                 }
 
                 double elapsedSec = _sessionClock.Elapsed.TotalSeconds;
-                long targetFrames = (long)Math.Floor(elapsedSec * fps) + 1;
-                long dueFrames = targetFrames - capturedFrames;
+                long wallClockPts = (long)Math.Floor(elapsedSec * fps);
 
-                if (dueFrames <= 0)
+                if (wallClockPts <= lastQueuedPts)
                 {
-                    double nextFrameSec = capturedFrames / (double)fps;
+                    double nextFrameSec = (lastQueuedPts + 1) / (double)fps;
                     int sleepMs = (int)Math.Floor((nextFrameSec - elapsedSec) * 1000.0);
                     if (sleepMs > 2)
                     {
@@ -460,22 +511,21 @@ public sealed class RecordingSessionController : IDisposable
                     break;
                 }
 
-                int framesToWrite = (int)Math.Clamp(dueFrames, 1, 5);
                 bool capturedNew = capturer.CaptureFrame();
-                bool hasPixels = capturedNew || capturedFrames == 0;
-
-                ring.EnqueueFrame(capturer.BufferPtr, framesToWrite, hasPixels);
-
-                capturedFrames += framesToWrite;
-                if (dueFrames > 5)
+                if (!_windowFallbackWarningEmitted && capturer.FellBackToScreenWindowCapture)
                 {
-                    capturedFrames = targetFrames;
+                    _windowFallbackWarningEmitted = true;
+                    AddWarningThreadSafe("Target window declined isolated PrintWindow rendering; switched to screen-area capture (overlapping windows may appear).");
                 }
+
+                bool hasPixels = capturedNew || lastQueuedPts < 0;
+                ring.EnqueueFrame(capturer.BufferPtr, wallClockPts, hasPixels);
+                lastQueuedPts = wallClockPts;
             }
         }
         catch (Exception ex)
         {
-            ErrorOccurred?.Invoke($"Screen capture error: {ex.Message}");
+            TriggerEmergencyStopOnFailure($"Screen capture crashed: {ex.Message}");
         }
         finally
         {
@@ -483,9 +533,6 @@ public sealed class RecordingSessionController : IDisposable
         }
     }
 
-    /// <summary>
-    /// Dedicated encoder consumer thread: pulls BGRA frames from the 3-slot ring buffer, converts/downscales to YUV, and encodes to MKV.
-    /// </summary>
     private void RunVideoEncodeConsumerLoop(CancellationToken token)
     {
         try
@@ -503,21 +550,18 @@ public sealed class RecordingSessionController : IDisposable
                         timeoutMs: 50,
                         out int slotIdx,
                         out nint bgraPtr,
-                        out int repeatCount,
+                        out long ptsIndex,
                         out bool isRepeatOnly))
                 {
                     try
                     {
                         if (!isRepeatOnly)
                         {
-                            writer.WriteVideoFrameBgra(bgraPtr, ring.Stride, repeatCount);
+                            writer.WriteVideoFrameBgra(bgraPtr, ring.Stride, ptsIndex);
                         }
                         else
                         {
-                            for (int i = 0; i < repeatCount; i++)
-                            {
-                                writer.RepeatLastVideoFrame();
-                            }
+                            writer.RepeatLastVideoFrame(ptsIndex);
                         }
                     }
                     finally
@@ -533,7 +577,7 @@ public sealed class RecordingSessionController : IDisposable
         }
         catch (Exception ex)
         {
-            ErrorOccurred?.Invoke($"Video encoder error: {ex.Message}");
+            TriggerEmergencyStopOnFailure($"Video encoder crashed: {ex.Message}");
         }
     }
 
@@ -593,31 +637,211 @@ public sealed class RecordingSessionController : IDisposable
         }
     }
 
-    public async Task<IReadOnlyList<string>> StopAsync()
+    /// <summary>
+    /// Stops the active session and finalizes all output files.
+    /// If a stop operation is already in progress, returns and awaits the exact same in-flight stop task
+    /// so exiting or clicking Stop twice never races against file finalization.
+    /// </summary>
+    public Task<RecordingStopResult> StopAsync()
     {
         lock (_stateLock)
         {
-            if (_state is RecorderState.Idle or RecorderState.Stopping)
+            if (_activeStopTask is not null)
             {
-                return LastCompletedFiles;
+                return _activeStopTask;
+            }
+
+            if (_state == RecorderState.Idle)
+            {
+                return Task.FromResult(LastStopResult);
             }
 
             _sessionClock.Stop();
+            long finalTargetPts = Math.Max(0, (long)Math.Floor(_sessionClock.Elapsed.TotalSeconds * _activeFrameRate) - 1);
             SetState(RecorderState.Stopping);
+
+            _activeStopTask = Task.Run(() => ExecuteStopAndFinalize(finalTargetPts));
+            return _activeStopTask;
+        }
+    }
+
+    /// <summary>
+    /// Blocks safely up to <paramref name="timeout"/> during Windows logoff/shutdown or explicit disposal
+    /// so any active or currently-saving recording finishes writing its container trailer cleanly.
+    /// </summary>
+    public RecordingStopResult StopBlockingForShutdown(TimeSpan timeout)
+    {
+        Task<RecordingStopResult>? taskToWait = null;
+
+        lock (_stateLock)
+        {
+            if (_state is RecorderState.Recording or RecorderState.Paused || _activeStopTask is not null)
+            {
+                taskToWait = StopAsync();
+            }
         }
 
-        await Task.Run(() =>
+        if (taskToWait is not null)
         {
-            CleanupActiveResources();
-        });
+            try
+            {
+                taskToWait.Wait(timeout);
+                if (taskToWait.IsCompletedSuccessfully)
+                {
+                    return taskToWait.Result;
+                }
+            }
+            catch
+            {
+                // Timeout or aggregate exception during OS shutdown
+            }
+        }
+
+        return LastStopResult;
+    }
+
+    private RecordingStopResult ExecuteStopAndFinalize(long finalTargetPts)
+    {
+        List<string> finalizeErrors = CleanupActiveResourcesAndFinalize(finalTargetPts);
 
         lock (_stateLock)
         {
             _activeCustomRegion = null;
-            LastCompletedFiles = _currentOutputFiles.ToList();
+
+            var salvagedFiles = _currentOutputFiles
+                .Where(f =>
+                {
+                    try { return File.Exists(f) && new FileInfo(f).Length > 0; }
+                    catch { return false; }
+                })
+                .ToList();
+
+            var allErrors = new List<string>(3);
+            if (!string.IsNullOrWhiteSpace(_latchedFatalError))
+            {
+                allErrors.Add(_latchedFatalError);
+            }
+            allErrors.AddRange(finalizeErrors);
+
+            bool hadError = allErrors.Count > 0;
+            string? combinedError = hadError ? string.Join(" ", allErrors) : null;
+            bool isSuccess = !hadError && salvagedFiles.Count > 0;
+
+            LastStopResult = new RecordingStopResult(
+                IsSuccess: isSuccess,
+                HadFatalError: hadError,
+                ErrorMessage: combinedError,
+                SavedFiles: salvagedFiles);
+
+            _activeStopTask = null;
             SetState(RecorderState.Idle);
-            return LastCompletedFiles;
+            return LastStopResult;
         }
+    }
+
+    private List<string> CleanupActiveResourcesAndFinalize(long? finalVideoPts)
+    {
+        var errors = new List<string>();
+
+        // Ensure cleanup/finalization runs at most once per recording session
+        if (Interlocked.Exchange(ref _sessionCleanupExecuted, 1) != 0)
+        {
+            return errors;
+        }
+
+        // 1. Stop capture & encoder threads first so all queued frames drain cleanly into MkvMediaWriter
+        try
+        {
+            if (_videoCts is not null)
+            {
+                _videoCts.Cancel();
+                if (_captureProducerThread is not null && Thread.CurrentThread != _captureProducerThread)
+                {
+                    _captureProducerThread.Join(TimeSpan.FromSeconds(2));
+                }
+                _frameRingBuffer?.CompleteAdding();
+                if (_encodeConsumerThread is not null && Thread.CurrentThread != _encodeConsumerThread)
+                {
+                    _encodeConsumerThread.Join(TimeSpan.FromSeconds(4));
+                }
+                _videoCts.Dispose();
+                _videoCts = null;
+                _captureProducerThread = null;
+                _encodeConsumerThread = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"Error stopping video threads: {ex.Message}");
+        }
+
+        // 2. Stop audio mixer before finalizing containers
+        try
+        {
+            if (_audioMixer is not null)
+            {
+                _audioMixer.AudioSamplesAvailable -= OnAudioSamplesAvailable;
+                _audioMixer.Stop();
+                _audioMixer.Dispose();
+                _audioMixer = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"Error stopping audio capture: {ex.Message}");
+        }
+
+        // 3. Finalize MKV container and surface any flush/trailer/IO error
+        if (_mkvWriter is not null)
+        {
+            try
+            {
+                _mkvWriter.FinalizeFile(finalVideoPts);
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"Failed finalizing MKV recording: {ex.Message}");
+            }
+            finally
+            {
+                try { _mkvWriter.Dispose(); } catch { }
+                _mkvWriter = null;
+            }
+        }
+
+        // 4. Finalize MP3 file and surface any flush/trailer/IO error
+        if (_mp3Writer is not null)
+        {
+            try
+            {
+                _mp3Writer.FinalizeFile();
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"Failed finalizing MP3 recording: {ex.Message}");
+            }
+            finally
+            {
+                try { _mp3Writer.Dispose(); } catch { }
+                _mp3Writer = null;
+            }
+        }
+
+        try
+        {
+            _frameRingBuffer?.Dispose();
+            _frameRingBuffer = null;
+        }
+        catch { }
+
+        try
+        {
+            _screenCapturer?.Dispose();
+            _screenCapturer = null;
+        }
+        catch { }
+
+        return errors;
     }
 
     public RecordingStatusSnapshot GetSnapshot()
@@ -650,6 +874,7 @@ public sealed class RecordingSessionController : IDisposable
             _state,
             _sessionClock.Elapsed,
             _mkvWriter?.EncodedVideoFrames ?? 0,
+            _frameRingBuffer?.DroppedFrames ?? 0,
             totalBytes,
             _lastCheckedFreeDiskBytes,
             _audioMixer?.SystemPeakLevel ?? _previewAudioMixer?.SystemPeakLevel ?? 0f,
@@ -658,67 +883,6 @@ public sealed class RecordingSessionController : IDisposable
             customReg,
             files,
             warnings);
-    }
-
-    private void CleanupActiveResources()
-    {
-        try
-        {
-            if (_videoCts is not null)
-            {
-                _videoCts.Cancel();
-                _captureProducerThread?.Join(TimeSpan.FromSeconds(2));
-                _frameRingBuffer?.CompleteAdding();
-                _encodeConsumerThread?.Join(TimeSpan.FromSeconds(3));
-                _videoCts.Dispose();
-                _videoCts = null;
-                _captureProducerThread = null;
-                _encodeConsumerThread = null;
-            }
-        }
-        catch { }
-
-        try
-        {
-            if (_audioMixer is not null)
-            {
-                _audioMixer.AudioSamplesAvailable -= OnAudioSamplesAvailable;
-                _audioMixer.Stop();
-                _audioMixer.Dispose();
-                _audioMixer = null;
-            }
-        }
-        catch { }
-
-        try
-        {
-            _mkvWriter?.FinalizeFile();
-            _mkvWriter?.Dispose();
-            _mkvWriter = null;
-        }
-        catch { }
-
-        try
-        {
-            _mp3Writer?.FinalizeFile();
-            _mp3Writer?.Dispose();
-            _mp3Writer = null;
-        }
-        catch { }
-
-        try
-        {
-            _frameRingBuffer?.Dispose();
-            _frameRingBuffer = null;
-        }
-        catch { }
-
-        try
-        {
-            _screenCapturer?.Dispose();
-            _screenCapturer = null;
-        }
-        catch { }
     }
 
     private void SetState(RecorderState newState)
@@ -735,6 +899,7 @@ public sealed class RecordingSessionController : IDisposable
         }
         _disposed = true;
         StopAudioPreviewInternal();
-        CleanupActiveResources();
+        StopBlockingForShutdown(TimeSpan.FromSeconds(5));
+        _ = CleanupActiveResourcesAndFinalize(finalVideoPts: null);
     }
 }

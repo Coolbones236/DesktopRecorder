@@ -6,8 +6,10 @@ using DesktopRecorder.Native;
 namespace DesktopRecorder.Capture;
 
 /// <summary>
-/// Zero-allocation reusable GDI DIBSection screen/window/region capturer with optional cursor &amp; click ripple compositing.
-/// Uses CPU-friendly DWM surface BitBlt to avoid AMD AMF / DXGI shared-texture black screens on Ryzen AI 9 integrated graphics.
+/// Zero-allocation reusable GDI DIBSection screen/window/region capturer.
+/// For window capture, supports isolated DWM PrintWindow(PW_RENDERFULLCONTENT) rendering so overlapping
+/// windows and popups do not appear in the video, automatically falling back to screen BitBlt (with a user warning)
+/// if a target window refuses isolated rendering.
 /// </summary>
 public sealed class GdiScreenCapturer : IDisposable
 {
@@ -31,11 +33,22 @@ public sealed class GdiScreenCapturer : IDisposable
     private readonly nint _targetWindow;
     private readonly bool _drawCursor;
     private readonly bool _highlightClicks;
+    private readonly bool _preferIsolatedWindowCapture;
 
     private nint _memDc;
     private nint _dibHandle;
     private nint _oldBitmap;
     private nint _bitsPtr;
+
+    // Secondary scratch surface allocated only for isolated PrintWindow capture
+    private nint _winScratchDc;
+    private nint _winScratchDib;
+    private nint _winScratchOldBmp;
+    private nint _winScratchBitsPtr;
+    private int _winScratchW;
+    private int _winScratchH;
+    private int _isolatedFailureStreak;
+
     private bool _disposed;
 
     public int Width { get; }
@@ -44,17 +57,30 @@ public sealed class GdiScreenCapturer : IDisposable
     public int BufferByteLength { get; }
     public nint BufferPtr => _bitsPtr;
 
+    /// <summary>
+    /// Becomes true if isolated window rendering (PrintWindow) could not render the target window
+    /// and the capturer fell back to desktop region BitBlt (where overlapping windows may be visible).
+    /// </summary>
+    public bool FellBackToScreenWindowCapture { get; private set; }
+
     public GdiScreenCapturer(
         PixelRect captureRegion,
         bool drawCursor,
         nint targetWindowHandle = 0,
-        bool highlightClicks = false)
+        bool highlightClicks = false,
+        bool isolateWindowCapture = true)
     {
         PixelRect normalized = captureRegion.NormalizeForYuv420();
         _fixedRegion = normalized;
         _targetWindow = targetWindowHandle;
         _drawCursor = drawCursor;
         _highlightClicks = highlightClicks;
+        _preferIsolatedWindowCapture = isolateWindowCapture && targetWindowHandle != nint.Zero;
+
+        if (targetWindowHandle != nint.Zero && !isolateWindowCapture)
+        {
+            FellBackToScreenWindowCapture = true;
+        }
 
         Width = normalized.Width;
         Height = normalized.Height;
@@ -75,20 +101,7 @@ public sealed class GdiScreenCapturer : IDisposable
                 throw new InvalidOperationException("Failed to create compatible GDI memory DC.");
             }
 
-            var bmi = new Win32Interop.BITMAPINFO
-            {
-                bmiHeader = new Win32Interop.BITMAPINFOHEADER
-                {
-                    biSize = (uint)Marshal.SizeOf<Win32Interop.BITMAPINFOHEADER>(),
-                    biWidth = Width,
-                    biHeight = -Height, // Top-down BGRA32 layout
-                    biPlanes = 1,
-                    biBitCount = 32,
-                    biCompression = Win32Interop.BI_RGB,
-                    biSizeImage = (uint)BufferByteLength
-                }
-            };
-
+            var bmi = CreateTopDownBmi(Width, Height);
             _dibHandle = Win32Interop.CreateDIBSection(screenDc, ref bmi, 0, out _bitsPtr, nint.Zero, 0);
             if (_dibHandle == nint.Zero || _bitsPtr == nint.Zero)
             {
@@ -105,6 +118,70 @@ public sealed class GdiScreenCapturer : IDisposable
                 Win32Interop.ReleaseDC(nint.Zero, screenDc);
             }
         }
+    }
+
+    private static Win32Interop.BITMAPINFO CreateTopDownBmi(int width, int height) => new()
+    {
+        bmiHeader = new Win32Interop.BITMAPINFOHEADER
+        {
+            biSize = (uint)Marshal.SizeOf<Win32Interop.BITMAPINFOHEADER>(),
+            biWidth = width,
+            biHeight = -height, // Top-down BGRA32 layout
+            biPlanes = 1,
+            biBitCount = 32,
+            biCompression = Win32Interop.BI_RGB,
+            biSizeImage = (uint)(width * height * 4)
+        }
+    };
+
+    private void EnsureWindowScratchSurface(nint screenDc, int fullWinW, int fullWinH)
+    {
+        if (_winScratchDc != nint.Zero && _winScratchW == fullWinW && _winScratchH == fullWinH)
+        {
+            return;
+        }
+
+        FreeWindowScratchSurface();
+
+        _winScratchDc = Win32Interop.CreateCompatibleDC(screenDc);
+        if (_winScratchDc == nint.Zero)
+        {
+            return;
+        }
+
+        var bmi = CreateTopDownBmi(fullWinW, fullWinH);
+        _winScratchDib = Win32Interop.CreateDIBSection(screenDc, ref bmi, 0, out _winScratchBitsPtr, nint.Zero, 0);
+        if (_winScratchDib == nint.Zero || _winScratchBitsPtr == nint.Zero)
+        {
+            FreeWindowScratchSurface();
+            return;
+        }
+
+        _winScratchOldBmp = Win32Interop.SelectObject(_winScratchDc, _winScratchDib);
+        _winScratchW = fullWinW;
+        _winScratchH = fullWinH;
+    }
+
+    private void FreeWindowScratchSurface()
+    {
+        if (_winScratchDc != nint.Zero && _winScratchOldBmp != nint.Zero)
+        {
+            Win32Interop.SelectObject(_winScratchDc, _winScratchOldBmp);
+            _winScratchOldBmp = nint.Zero;
+        }
+        if (_winScratchDib != nint.Zero)
+        {
+            Win32Interop.DeleteObject(_winScratchDib);
+            _winScratchDib = nint.Zero;
+        }
+        if (_winScratchDc != nint.Zero)
+        {
+            Win32Interop.DeleteDC(_winScratchDc);
+            _winScratchDc = nint.Zero;
+        }
+        _winScratchBitsPtr = nint.Zero;
+        _winScratchW = 0;
+        _winScratchH = 0;
     }
 
     /// <summary>
@@ -146,41 +223,65 @@ public sealed class GdiScreenCapturer : IDisposable
             int destW = Width;
             int destH = Height;
 
-            if (!scaleToFit)
-            {
-                Win32Interop.BitBlt(
-                    _memDc,
-                    0,
-                    0,
-                    Width,
-                    Height,
-                    screenDc,
-                    sourceRect.X,
-                    sourceRect.Y,
-                    Win32Interop.SRCCOPY);
-            }
-            else
+            if (scaleToFit)
             {
                 Win32Interop.PatBlt(_memDc, 0, 0, Width, Height, Win32Interop.BLACKNESS);
-
                 double scale = Math.Min((double)Width / sourceRect.Width, (double)Height / sourceRect.Height);
                 destW = Math.Max(1, (int)Math.Round(sourceRect.Width * scale));
                 destH = Math.Max(1, (int)Math.Round(sourceRect.Height * scale));
                 destX = (Width - destW) / 2;
                 destY = (Height - destH) / 2;
+            }
 
-                Win32Interop.StretchBlt(
-                    _memDc,
-                    destX,
-                    destY,
-                    destW,
-                    destH,
-                    screenDc,
-                    sourceRect.X,
-                    sourceRect.Y,
-                    sourceRect.Width,
-                    sourceRect.Height,
-                    Win32Interop.SRCCOPY);
+            bool capturedViaIsolatedPrintWindow = false;
+            if (_preferIsolatedWindowCapture && !FellBackToScreenWindowCapture)
+            {
+                capturedViaIsolatedPrintWindow = TryCaptureWindowIsolated(screenDc, sourceRect, destX, destY, destW, destH, scaleToFit);
+                if (!capturedViaIsolatedPrintWindow)
+                {
+                    _isolatedFailureStreak++;
+                    if (_isolatedFailureStreak >= 3)
+                    {
+                        FellBackToScreenWindowCapture = true;
+                        FreeWindowScratchSurface();
+                    }
+                }
+                else
+                {
+                    _isolatedFailureStreak = 0;
+                }
+            }
+
+            if (!capturedViaIsolatedPrintWindow)
+            {
+                if (!scaleToFit)
+                {
+                    Win32Interop.BitBlt(
+                        _memDc,
+                        0,
+                        0,
+                        Width,
+                        Height,
+                        screenDc,
+                        sourceRect.X,
+                        sourceRect.Y,
+                        Win32Interop.SRCCOPY);
+                }
+                else
+                {
+                    Win32Interop.StretchBlt(
+                        _memDc,
+                        destX,
+                        destY,
+                        destW,
+                        destH,
+                        screenDc,
+                        sourceRect.X,
+                        sourceRect.Y,
+                        sourceRect.Width,
+                        sourceRect.Height,
+                        Win32Interop.SRCCOPY);
+                }
             }
 
             if (_highlightClicks)
@@ -201,6 +302,80 @@ public sealed class GdiScreenCapturer : IDisposable
         }
     }
 
+    private unsafe bool TryCaptureWindowIsolated(
+        nint screenDc,
+        PixelRect visibleDwmBounds,
+        int destX,
+        int destY,
+        int destW,
+        int destH,
+        bool scaleToFit)
+    {
+        if (!Win32Interop.GetWindowRect(_targetWindow, out Win32Interop.RECT fullWinRect)
+            || fullWinRect.Width < 16
+            || fullWinRect.Height < 16)
+        {
+            return false;
+        }
+
+        EnsureWindowScratchSurface(screenDc, fullWinRect.Width, fullWinRect.Height);
+        if (_winScratchDc == nint.Zero || _winScratchBitsPtr == nint.Zero)
+        {
+            return false;
+        }
+
+        // Clear scratch buffer before PrintWindow so we can verify non-empty rendering
+        Win32Interop.PatBlt(_winScratchDc, 0, 0, _winScratchW, _winScratchH, Win32Interop.BLACKNESS);
+
+        if (!Win32Interop.PrintWindow(_targetWindow, _winScratchDc, Win32Interop.PW_RENDERFULLCONTENT))
+        {
+            return false;
+        }
+
+        // Sample 24 distributed pixels to detect apps that return true from PrintWindow while leaving an all-zero buffer
+        uint* px = (uint*)_winScratchBitsPtr;
+        int totalPixels = _winScratchW * _winScratchH;
+        int step = Math.Max(1, totalPixels / 25);
+        bool anyNonZero = false;
+        for (int idx = step / 2; idx < totalPixels; idx += step)
+        {
+            if ((px[idx] & 0x00FFFFFFu) != 0)
+            {
+                anyNonZero = true;
+                break;
+            }
+        }
+
+        if (!anyNonZero)
+        {
+            return false;
+        }
+
+        // Crop out Windows 10/11's invisible 7px DWM resize/shadow margin
+        int cropX = Math.Clamp(visibleDwmBounds.X - fullWinRect.Left, 0, Math.Max(0, _winScratchW - 16));
+        int cropY = Math.Clamp(visibleDwmBounds.Y - fullWinRect.Top, 0, Math.Max(0, _winScratchH - 16));
+        int cropW = Math.Min(visibleDwmBounds.Width, _winScratchW - cropX);
+        int cropH = Math.Min(visibleDwmBounds.Height, _winScratchH - cropY);
+
+        if (!scaleToFit && cropW == Width && cropH == Height)
+        {
+            return Win32Interop.BitBlt(_memDc, 0, 0, Width, Height, _winScratchDc, cropX, cropY, Win32Interop.SRCCOPY);
+        }
+
+        return Win32Interop.StretchBlt(
+            _memDc,
+            destX,
+            destY,
+            destW,
+            destH,
+            _winScratchDc,
+            cropX,
+            cropY,
+            cropW,
+            cropH,
+            Win32Interop.SRCCOPY);
+    }
+
     private void UpdateAndDrawClickRipples(PixelRect sourceRect, int destX, int destY, int destW, int destH)
     {
         bool leftDown = (Win32Interop.GetAsyncKeyState(Win32Interop.VK_LBUTTON) & 0x8000) != 0;
@@ -213,11 +388,11 @@ public sealed class GdiScreenCapturer : IDisposable
         {
             if (leftDown && !_wasLeftDown)
             {
-                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 56, g: 189, b: 248); // Sky Blue
+                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 56, g: 189, b: 248);
             }
             if (rightDown && !_wasRightDown)
             {
-                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 245, g: 158, b: 11); // Amber
+                SpawnRipple(cursorPt.X, cursorPt.Y, now, r: 245, g: 158, b: 11);
             }
         }
 
@@ -227,7 +402,6 @@ public sealed class GdiScreenCapturer : IDisposable
         double scaleX = (double)destW / Math.Max(1, sourceRect.Width);
         double scaleY = (double)destH / Math.Max(1, sourceRect.Height);
 
-        // Subtle held-down halo at live cursor tip
         if (hasCursorPos && (leftDown || rightDown))
         {
             int cx = destX + (int)Math.Round((cursorPt.X - sourceRect.X) * scaleX);
@@ -238,7 +412,6 @@ public sealed class GdiScreenCapturer : IDisposable
             DrawAlphaCircleFilled(cx, cy, radius: 10f, hr, hg, hb, alpha: 75);
         }
 
-        // Expanding fade-out click rings
         for (int i = 0; i < _ripples.Length; i++)
         {
             if (!_ripples[i].Active)
@@ -471,6 +644,8 @@ public sealed class GdiScreenCapturer : IDisposable
             return;
         }
         _disposed = true;
+
+        FreeWindowScratchSurface();
 
         if (_memDc != nint.Zero && _oldBitmap != nint.Zero)
         {

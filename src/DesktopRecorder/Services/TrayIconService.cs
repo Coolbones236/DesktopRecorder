@@ -154,6 +154,15 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon.ShowBalloonTip(3000, title, message, Forms.ToolTipIcon.Info);
     }
 
+    public void ShowErrorNotification(string title, string message)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _notifyIcon.ShowBalloonTip(4500, title, message, Forms.ToolTipIcon.Error);
+    }
+
     private static string TruncateTooltip(string text) =>
         text.Length <= 63 ? text : text[..63];
 

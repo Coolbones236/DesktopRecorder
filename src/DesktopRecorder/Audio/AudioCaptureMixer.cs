@@ -8,12 +8,26 @@ using NAudio.Wave.SampleProviders;
 namespace DesktopRecorder.Audio;
 
 /// <summary>
-/// Downmixes 3+ channel audio (e.g., 5.1 or 7.1 virtual surround gaming headsets) cleanly into 2-channel stereo.
+/// Downmixes 3+ channel audio (Quad 4.0, 5.0, 5.1, 6.1, 7.1, and custom WAVEFORMATEXTENSIBLE speaker masks)
+/// into 2-channel stereo using ITU-R BS.775 coefficients.
 /// </summary>
-internal sealed class MultiChannelToStereoSampleProvider : ISampleProvider
+public sealed class MultiChannelToStereoSampleProvider : ISampleProvider
 {
+    private const int SPEAKER_FRONT_LEFT = 0x1;
+    private const int SPEAKER_FRONT_RIGHT = 0x2;
+    private const int SPEAKER_FRONT_CENTER = 0x4;
+    private const int SPEAKER_LOW_FREQUENCY = 0x8;
+    private const int SPEAKER_BACK_LEFT = 0x10;
+    private const int SPEAKER_BACK_RIGHT = 0x20;
+    private const int SPEAKER_FRONT_LEFT_OF_CENTER = 0x40;
+    private const int SPEAKER_FRONT_RIGHT_OF_CENTER = 0x80;
+    private const int SPEAKER_BACK_CENTER = 0x100;
+    private const int SPEAKER_SIDE_LEFT = 0x200;
+    private const int SPEAKER_SIDE_RIGHT = 0x400;
+
     private readonly ISampleProvider _source;
     private readonly int _sourceChannels;
+    private readonly (float Left, float Right)[] _weights;
     private float[] _sourceBuffer = [];
 
     public WaveFormat WaveFormat { get; }
@@ -26,7 +40,95 @@ internal sealed class MultiChannelToStereoSampleProvider : ISampleProvider
         {
             throw new ArgumentException("Source must have at least 3 channels.", nameof(source));
         }
+
+        _weights = BuildChannelWeights(source.WaveFormat);
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 2);
+    }
+
+    private static (float Left, float Right)[] BuildChannelWeights(WaveFormat format)
+    {
+        int channels = format.Channels;
+
+        // If WAVEFORMATEXTENSIBLE specifies an explicit speaker bitmask matching the channel count, map each bit directly
+        if (format is WaveFormatExtensible ext && (int)ext.ChannelMask != 0)
+        {
+            var maskWeights = TryBuildFromSpeakerMask((int)ext.ChannelMask, channels);
+            if (maskWeights is not null)
+            {
+                return maskWeights;
+            }
+        }
+
+        // Standard ITU-R / SMPTE channel layouts by channel count
+        const float c = 0.70710678f; // -3 dB power-preserving pan
+        return channels switch
+        {
+            // 3.0: FL, FR, FC
+            3 => [(1f, 0f), (0f, 1f), (c, c)],
+
+            // 4.0 Quadraphonic: FL, FR, BL, BR (Ch2 is Rear-Left, NOT Center!)
+            4 => [(1f, 0f), (0f, 1f), (c, 0f), (0f, c)],
+
+            // 5.0: FL, FR, FC, BL, BR
+            5 => [(1f, 0f), (0f, 1f), (c, c), (c, 0f), (0f, c)],
+
+            // 5.1: FL, FR, FC, LFE, BL, BR
+            6 => [(1f, 0f), (0f, 1f), (c, c), (0f, 0f), (c, 0f), (0f, c)],
+
+            // 6.1: FL, FR, FC, LFE, BC, SL, SR
+            7 => [(1f, 0f), (0f, 1f), (c, c), (0f, 0f), (0.5f, 0.5f), (c, 0f), (0f, c)],
+
+            // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR (includes both rear AND side channels)
+            8 => [(1f, 0f), (0f, 1f), (c, c), (0f, 0f), (c, 0f), (0f, c), (c, 0f), (0f, c)],
+
+            _ => BuildFallbackWeights(channels)
+        };
+    }
+
+    private static (float Left, float Right)[]? TryBuildFromSpeakerMask(int mask, int channels)
+    {
+        var list = new List<(float Left, float Right)>(channels);
+        const float c = 0.70710678f;
+
+        for (int bit = 0; bit < 31 && list.Count < channels; bit++)
+        {
+            int flag = 1 << bit;
+            if ((mask & flag) == 0)
+            {
+                continue;
+            }
+
+            (float l, float r) = flag switch
+            {
+                SPEAKER_FRONT_LEFT => (1f, 0f),
+                SPEAKER_FRONT_RIGHT => (0f, 1f),
+                SPEAKER_FRONT_CENTER => (c, c),
+                SPEAKER_LOW_FREQUENCY => (0f, 0f),
+                SPEAKER_BACK_LEFT => (c, 0f),
+                SPEAKER_BACK_RIGHT => (0f, c),
+                SPEAKER_FRONT_LEFT_OF_CENTER => (0.85f, 0.15f),
+                SPEAKER_FRONT_RIGHT_OF_CENTER => (0.15f, 0.85f),
+                SPEAKER_BACK_CENTER => (0.5f, 0.5f),
+                SPEAKER_SIDE_LEFT => (c, 0f),
+                SPEAKER_SIDE_RIGHT => (0f, c),
+                _ => ((list.Count & 1) == 0 ? (0.5f, 0f) : (0f, 0.5f))
+            };
+            list.Add((l, r));
+        }
+
+        return list.Count == channels ? list.ToArray() : null;
+    }
+
+    private static (float Left, float Right)[] BuildFallbackWeights(int channels)
+    {
+        var weights = new (float Left, float Right)[channels];
+        weights[0] = (1f, 0f);
+        weights[1] = (0f, 1f);
+        for (int i = 2; i < channels; i++)
+        {
+            weights[i] = (i & 1) == 0 ? (0.5f, 0f) : (0f, 0.5f);
+        }
+        return weights;
     }
 
     public int Read(Span<float> buffer)
@@ -45,20 +147,15 @@ internal sealed class MultiChannelToStereoSampleProvider : ISampleProvider
         for (int f = 0; f < framesRead; f++)
         {
             int srcBase = f * _sourceChannels;
-            float left = _sourceBuffer[srcBase];
-            float right = _sourceBuffer[srcBase + 1];
+            float left = 0f;
+            float right = 0f;
 
-            if (_sourceChannels >= 3)
+            for (int ch = 0; ch < _sourceChannels; ch++)
             {
-                float center = _sourceBuffer[srcBase + 2] * 0.7071f;
-                left += center;
-                right += center;
-            }
-
-            if (_sourceChannels >= 6)
-            {
-                left += _sourceBuffer[srcBase + 4] * 0.5f;
-                right += _sourceBuffer[srcBase + 5] * 0.5f;
+                float sample = _sourceBuffer[srcBase + ch];
+                var (lw, rw) = _weights[ch];
+                left += sample * lw;
+                right += sample * rw;
             }
 
             buffer[f * 2] = left;
@@ -80,8 +177,8 @@ public delegate void AudioMixChunkHandler(
 
 /// <summary>
 /// Captures Windows Desktop Audio (WASAPI Loopback) and/or Microphone (WASAPI Capture),
-/// normalizes both to 48 kHz Stereo IEEE Float32, automatically recovers across headset hot-plugs,
-/// and emits drift-free wall-clock paced mixed + isolated audio blocks.
+/// normalizes both to 48 kHz Stereo IEEE Float32, compensates for hardware audio clock drift over long recordings,
+/// recovers across headset hot-plugs without lock-order inversions, and surfaces downstream write errors immediately.
 /// </summary>
 public sealed class AudioCaptureMixer : IDisposable
 {
@@ -102,12 +199,14 @@ public sealed class AudioCaptureMixer : IDisposable
     private WasapiLoopbackCapture? _systemCapture;
     private BufferedWaveProvider? _systemBuffer;
     private ISampleProvider? _systemSampleProvider;
+    private readonly DriftCompensatedStereoQueue _systemDriftQueue = new();
 
     private MMDevice? _micDevice;
     private string? _activeMicDeviceId;
     private WasapiCapture? _micCapture;
     private BufferedWaveProvider? _micBuffer;
     private ISampleProvider? _micSampleProvider;
+    private readonly DriftCompensatedStereoQueue _micDriftQueue = new();
 
     private CancellationTokenSource? _cts;
     private Thread? _mixThread;
@@ -115,6 +214,7 @@ public sealed class AudioCaptureMixer : IDisposable
     private volatile bool _pendingSystemReconnect;
     private volatile bool _pendingMicReconnect;
     private long _lastReconnectRequestTicks;
+    private int _clearBuffersRequested;
 
     private volatile bool _isPaused;
     private volatile float _systemVolume = 1.0f;
@@ -142,6 +242,7 @@ public sealed class AudioCaptureMixer : IDisposable
 
     public event AudioMixChunkHandler? AudioSamplesAvailable;
     public event Action<string>? DeviceHotSwapped;
+    public event Action<Exception>? AudioWriteFailed;
 
     public AudioCaptureMixer(
         bool enableSystemAudio,
@@ -251,7 +352,10 @@ public sealed class AudioCaptureMixer : IDisposable
         _watcherEnumerator = null;
     }
 
-    private void InitializeSystemLoopback(bool isReconnect)
+    /// <summary>
+    /// Must be called inside <see cref="_deviceLock"/>. Returns an optional notification message to raise AFTER releasing the lock.
+    /// </summary>
+    private string? InitializeSystemLoopback(bool isReconnect)
     {
         CleanupSystemCapture();
 
@@ -264,7 +368,7 @@ public sealed class AudioCaptureMixer : IDisposable
                 {
                     StartupWarnings.Add("No active speaker/headphone output device found; desktop audio will be silent.");
                 }
-                return;
+                return null;
             }
 
             _activeSystemDeviceId = _systemDevice.ID;
@@ -274,10 +378,11 @@ public sealed class AudioCaptureMixer : IDisposable
             var localBuffer = new BufferedWaveProvider(_systemCapture.WaveFormat)
             {
                 DiscardOnBufferOverflow = true,
-                ReadFully = true
+                ReadFully = false // Read only actual captured bytes so DriftCompensatedStereoQueue tracks true hardware clock rate
             };
             _systemBuffer = localBuffer;
             _systemSampleProvider = BuildNormalized48kStereoChain(localBuffer);
+            _systemDriftQueue.Clear();
 
             _systemCapture.DataAvailable += (_, e) =>
             {
@@ -297,11 +402,7 @@ public sealed class AudioCaptureMixer : IDisposable
             };
 
             _systemCapture.StartRecording();
-
-            if (isReconnect)
-            {
-                DeviceHotSwapped?.Invoke($"Desktop audio automatically switched to '{friendlyName}'.");
-            }
+            return isReconnect ? $"Desktop audio automatically switched to '{friendlyName}'." : null;
         }
         catch (Exception ex)
         {
@@ -310,10 +411,14 @@ public sealed class AudioCaptureMixer : IDisposable
                 StartupWarnings.Add($"Desktop audio unavailable: {ex.Message}");
             }
             CleanupSystemCapture();
+            return null;
         }
     }
 
-    private void InitializeMicrophone(bool isReconnect)
+    /// <summary>
+    /// Must be called inside <see cref="_deviceLock"/>. Returns an optional notification message to raise AFTER releasing the lock.
+    /// </summary>
+    private string? InitializeMicrophone(bool isReconnect)
     {
         CleanupMicCapture();
 
@@ -326,7 +431,7 @@ public sealed class AudioCaptureMixer : IDisposable
                 {
                     StartupWarnings.Add("No active microphone found; recording without mic input.");
                 }
-                return;
+                return null;
             }
 
             _activeMicDeviceId = _micDevice.ID;
@@ -336,10 +441,11 @@ public sealed class AudioCaptureMixer : IDisposable
             var localBuffer = new BufferedWaveProvider(_micCapture.WaveFormat)
             {
                 DiscardOnBufferOverflow = true,
-                ReadFully = true
+                ReadFully = false
             };
             _micBuffer = localBuffer;
             _micSampleProvider = BuildNormalized48kStereoChain(localBuffer);
+            _micDriftQueue.Clear();
 
             _micCapture.DataAvailable += (_, e) =>
             {
@@ -359,11 +465,7 @@ public sealed class AudioCaptureMixer : IDisposable
             };
 
             _micCapture.StartRecording();
-
-            if (isReconnect)
-            {
-                DeviceHotSwapped?.Invoke($"Microphone automatically switched to '{friendlyName}'.");
-            }
+            return isReconnect ? $"Microphone automatically switched to '{friendlyName}'." : null;
         }
         catch (Exception ex)
         {
@@ -372,6 +474,7 @@ public sealed class AudioCaptureMixer : IDisposable
                 StartupWarnings.Add($"Microphone unavailable: {ex.Message}");
             }
             CleanupMicCapture();
+            return null;
         }
     }
 
@@ -397,6 +500,10 @@ public sealed class AudioCaptureMixer : IDisposable
         return provider;
     }
 
+    /// <summary>
+    /// Lock-free pause toggle: avoids acquiring <see cref="_deviceLock"/> while caller holds controller state lock,
+    /// preventing AB-BA deadlocks with background audio endpoint hot-swap notifications.
+    /// </summary>
     public void SetPaused(bool paused)
     {
         if (_isPaused == paused)
@@ -405,11 +512,8 @@ public sealed class AudioCaptureMixer : IDisposable
         }
 
         _isPaused = paused;
-        lock (_deviceLock)
-        {
-            _systemBuffer?.ClearBuffer();
-            _micBuffer?.ClearBuffer();
-        }
+        Interlocked.Exchange(ref _clearBuffersRequested, 1);
+
         if (paused)
         {
             _systemPeakLevel = 0f;
@@ -424,13 +528,15 @@ public sealed class AudioCaptureMixer : IDisposable
             return;
         }
 
-        // Wait 450 ms after the most recent device change notification for Windows audio routing to settle
         long reqTicks = Interlocked.Read(ref _lastReconnectRequestTicks);
         double ageSec = (Stopwatch.GetTimestamp() - reqTicks) / (double)Stopwatch.Frequency;
         if (ageSec < 0.45)
         {
             return;
         }
+
+        string? sysNotice = null;
+        string? micNotice = null;
 
         lock (_deviceLock)
         {
@@ -442,15 +548,53 @@ public sealed class AudioCaptureMixer : IDisposable
             if (_pendingSystemReconnect)
             {
                 _pendingSystemReconnect = false;
-                InitializeSystemLoopback(isReconnect: true);
+                sysNotice = InitializeSystemLoopback(isReconnect: true);
             }
 
             if (_pendingMicReconnect)
             {
                 _pendingMicReconnect = false;
-                InitializeMicrophone(isReconnect: true);
+                micNotice = InitializeMicrophone(isReconnect: true);
             }
         }
+
+        // Always raise events OUTSIDE _deviceLock so subscribers acquiring controller locks can never deadlock!
+        if (sysNotice is not null)
+        {
+            DeviceHotSwapped?.Invoke(sysNotice);
+        }
+        if (micNotice is not null)
+        {
+            DeviceHotSwapped?.Invoke(micNotice);
+        }
+    }
+
+    private static bool DrainAvailableIntoDriftQueue(
+        BufferedWaveProvider? rawBuffer,
+        ISampleProvider? normalizedStereoProvider,
+        DriftCompensatedStereoQueue driftQueue,
+        float[] drainScratch)
+    {
+        if (rawBuffer is null || normalizedStereoProvider is null || rawBuffer.BufferedBytes <= 0)
+        {
+            return false;
+        }
+
+        bool pushedAny = false;
+        while (rawBuffer.BufferedBytes > 0)
+        {
+            int samplesRead = normalizedStereoProvider.Read(drainScratch);
+            if (samplesRead < OutputChannels)
+            {
+                break;
+            }
+
+            int framesRead = samplesRead / OutputChannels;
+            driftQueue.EnqueueInterleaved(drainScratch.AsSpan(0, framesRead * OutputChannels), framesRead);
+            pushedAny = true;
+        }
+
+        return pushedAny;
     }
 
     private void RunWallClockMixLoop(CancellationToken token)
@@ -458,6 +602,7 @@ public sealed class AudioCaptureMixer : IDisposable
         const int chunkFrames = 960; // 20 ms at 48,000 Hz
         const int maxFramesPerTick = chunkFrames * 4;
 
+        float[] drainScratch = new float[4096 * OutputChannels];
         float[] sysTemp = new float[maxFramesPerTick * OutputChannels];
         float[] micTemp = new float[maxFramesPerTick * OutputChannels];
         float[] sysGained = new float[maxFramesPerTick * OutputChannels];
@@ -470,6 +615,17 @@ public sealed class AudioCaptureMixer : IDisposable
 
         while (!token.IsCancellationRequested)
         {
+            if (Interlocked.Exchange(ref _clearBuffersRequested, 0) != 0)
+            {
+                lock (_deviceLock)
+                {
+                    _systemBuffer?.ClearBuffer();
+                    _micBuffer?.ClearBuffer();
+                    _systemDriftQueue.Clear();
+                    _micDriftQueue.Clear();
+                }
+            }
+
             ProcessPendingHotPlugReconnects();
 
             if (_isPaused)
@@ -508,7 +664,8 @@ public sealed class AudioCaptureMixer : IDisposable
             {
                 try
                 {
-                    _systemSampleProvider?.Read(sysTemp.AsSpan(0, samplesToEmit));
+                    bool sysGotNew = DrainAvailableIntoDriftQueue(_systemBuffer, _systemSampleProvider, _systemDriftQueue, drainScratch);
+                    _systemDriftQueue.PullDriftCompensated(sysTemp.AsSpan(0, samplesToEmit), framesToEmit, sysGotNew);
                 }
                 catch
                 {
@@ -518,7 +675,8 @@ public sealed class AudioCaptureMixer : IDisposable
 
                 try
                 {
-                    _micSampleProvider?.Read(micTemp.AsSpan(0, samplesToEmit));
+                    bool micGotNew = DrainAvailableIntoDriftQueue(_micBuffer, _micSampleProvider, _micDriftQueue, drainScratch);
+                    _micDriftQueue.PullDriftCompensated(micTemp.AsSpan(0, samplesToEmit), framesToEmit, micGotNew);
                 }
                 catch
                 {
@@ -556,9 +714,11 @@ public sealed class AudioCaptureMixer : IDisposable
             {
                 AudioSamplesAvailable?.Invoke(mixOut, sysGained, micGained, framesToEmit);
             }
-            catch
+            catch (Exception ex)
             {
-                // Keep mixer alive even if downstream listener throws transiently
+                // Do not swallow downstream encoder/disk write errors — notify session controller immediately!
+                AudioWriteFailed?.Invoke(ex);
+                break;
             }
         }
     }
@@ -581,7 +741,10 @@ public sealed class AudioCaptureMixer : IDisposable
         if (_cts is not null)
         {
             _cts.Cancel();
-            _mixThread?.Join(TimeSpan.FromSeconds(2));
+            if (_mixThread is not null && Thread.CurrentThread != _mixThread)
+            {
+                _mixThread.Join(TimeSpan.FromSeconds(2));
+            }
             _cts.Dispose();
             _cts = null;
             _mixThread = null;
@@ -592,6 +755,8 @@ public sealed class AudioCaptureMixer : IDisposable
             UnregisterHotPlugWatcher();
             CleanupSystemCapture();
             CleanupMicCapture();
+            _systemDriftQueue.Clear();
+            _micDriftQueue.Clear();
         }
 
         _systemPeakLevel = 0f;

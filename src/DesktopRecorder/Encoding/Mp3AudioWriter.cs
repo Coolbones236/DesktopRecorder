@@ -9,6 +9,7 @@ namespace DesktopRecorder.Encoding;
 
 /// <summary>
 /// Streams mixed 48 kHz stereo float32 audio directly to an MP3 file using bundled libmp3lame.
+/// Surfaces write and finalization errors rather than swallowing them.
 /// </summary>
 public sealed class Mp3AudioWriter : IDisposable
 {
@@ -137,6 +138,10 @@ public sealed class Mp3AudioWriter : IDisposable
         }
     }
 
+    /// <summary>
+    /// Flushes buffered audio frames, writes the MP3/Xing trailer, and closes the output IO stream.
+    /// Rethrows any encoder or disk I/O error so callers never mistake a failed save for a valid file.
+    /// </summary>
     public void FinalizeFile()
     {
         lock (_syncLock)
@@ -147,6 +152,7 @@ public sealed class Mp3AudioWriter : IDisposable
             }
             _finalized = true;
 
+            Exception? ioCloseError = null;
             try
             {
                 if (_headerWritten)
@@ -169,7 +175,15 @@ public sealed class Mp3AudioWriter : IDisposable
                     _formatContext.Pb = null;
                     _ioContext.Dispose();
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    ioCloseError = ex;
+                }
+            }
+
+            if (ioCloseError is not null)
+            {
+                throw new IOException($"Failed closing MP3 output file '{OutputPath}': {ioCloseError.Message}", ioCloseError);
             }
         }
     }
@@ -185,11 +199,14 @@ public sealed class Mp3AudioWriter : IDisposable
 
             try
             {
-                FinalizeFile();
+                if (!_finalized)
+                {
+                    FinalizeFile();
+                }
             }
             catch
             {
-                // Ensure native resources still get freed cleanly
+                // Last-resort cleanup when disposed without explicit FinalizeFile()
             }
 
             _disposed = true;

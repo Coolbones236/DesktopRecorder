@@ -146,8 +146,9 @@ internal sealed class MkvAudioTrackEncoder : IDisposable
 }
 
 /// <summary>
-/// Streams BGRA32 desktop frames and 1 or 3 stereo audio tracks into a crash-resilient Matroska (.mkv) container.
-/// Supports on-the-fly resolution downscaling (e.g., 2.8K/4K -> 1080p/720p) via swscale and multi-track audio.
+/// Streams BGRA32 desktop frames and 1 or 3 stereo audio tracks into a Matroska (.mkv) container.
+/// Uses wall-clock PTS indices so dropped frames never cause A/V desync, applies ITU-R BT.709 HD color conversion and metadata,
+/// and surfaces all write/finalization failures explicitly.
 /// </summary>
 public sealed unsafe class MkvMediaWriter : IDisposable
 {
@@ -167,7 +168,8 @@ public sealed unsafe class MkvMediaWriter : IDisposable
     private readonly MkvAudioTrackEncoder? _desktopOnlyAudioTrack;
     private readonly MkvAudioTrackEncoder? _micOnlyAudioTrack;
 
-    private long _nextVideoPts;
+    private long _lastVideoPts = -1;
+    private long _encodedVideoFrames;
     private bool _hasConvertedFrame;
     private bool _headerWritten;
     private bool _finalized;
@@ -182,7 +184,8 @@ public sealed unsafe class MkvMediaWriter : IDisposable
     public int AudioTrackCount { get; }
     public string ActiveVideoEncoderName { get; }
     public string? FallbackNotice { get; }
-    public long EncodedVideoFrames => Interlocked.Read(ref _nextVideoPts);
+    public long EncodedVideoFrames => Interlocked.Read(ref _encodedVideoFrames);
+    public long LastVideoPts => Interlocked.Read(ref _lastVideoPts);
 
     public MkvMediaWriter(
         string outputPath,
@@ -209,12 +212,16 @@ public sealed unsafe class MkvMediaWriter : IDisposable
         _formatContext = FormatContext.AllocOutput(formatName: "matroska", fileName: outputPath);
         bool globalHeader = _formatContext.OutputFormat is { } ofmt && (ofmt.Flags & AVFMT.Globalheader) != 0;
 
-        // 1. Initialize Video Encoder (with automatic fallback to libx264 if hardware encoder fails)
+        // 1. Initialize Video Encoder with ITU-R BT.709 color signaling
         (_videoCodecContext, Codec chosenVideoCodec, ActiveVideoEncoderName, FallbackNotice) =
             OpenVideoEncoderWithFallback(Width, Height, FrameRate, encoderChoice, quality, globalHeader);
 
         _videoStream = _formatContext.NewStream(chosenVideoCodec);
         _videoStream.Codecpar!.CopyFrom(_videoCodecContext);
+        _videoStream.Codecpar.ColorRange = AVColorRange.Mpeg;
+        _videoStream.Codecpar.ColorSpace = AVColorSpace.Bt709;
+        _videoStream.Codecpar.ColorPrimaries = AVColorPrimaries.Bt709;
+        _videoStream.Codecpar.ColorTrc = AVColorTransferCharacteristic.Bt709;
         _videoStream.TimeBase = _videoCodecContext.TimeBase;
         _videoStream.AvgFrameRate = _videoCodecContext.Framerate;
         _videoStream.RFrameRate = _videoCodecContext.Framerate;
@@ -232,11 +239,17 @@ public sealed unsafe class MkvMediaWriter : IDisposable
             _videoCodecContext.PixelFormat,
             scaleAlgo);
 
+        ConfigureBt709ColorConversion(_pixelConverter);
+
         _yuvFrame = new Frame
         {
             Width = Width,
             Height = Height,
-            Format = (int)_videoCodecContext.PixelFormat
+            Format = (int)_videoCodecContext.PixelFormat,
+            ColorRange = AVColorRange.Mpeg,
+            Colorspace = AVColorSpace.Bt709,
+            ColorPrimaries = AVColorPrimaries.Bt709,
+            ColorTrc = AVColorTransferCharacteristic.Bt709
         };
         _yuvFrame.EnsureBuffer();
         InitializeYuvFrameToBlack(_yuvFrame, _videoCodecContext.PixelFormat, Width, Height);
@@ -301,8 +314,25 @@ public sealed unsafe class MkvMediaWriter : IDisposable
     }
 
     /// <summary>
-    /// Initializes YUV planes to neutral black (Y=16, U/V=128) rather than raw zero (Y=0, U=0, V=0 which renders bright green).
+    /// Configures libswscale to convert full-range PC sRGB/BGRA (0..255) into standard limited-range ITU-R BT.709 YUV (16..235).
     /// </summary>
+    public static void ConfigureBt709ColorConversion(PixelConverter converter)
+    {
+        int* bt709 = ffmpeg.sws_getCoefficients((int)SWS_CS.Itu709);
+        if (bt709 != null)
+        {
+            ffmpeg.sws_setColorspaceDetails(
+                (SwsContext*)converter,
+                bt709,
+                srcRange: 1, // Full-range RGB input (0..255)
+                bt709,
+                dstRange: 0, // MPEG/TV-range YUV output (16..235)
+                brightness: 0,
+                contrast: 1 << 16,
+                saturation: 1 << 16);
+        }
+    }
+
     private static void InitializeYuvFrameToBlack(Frame frame, AVPixelFormat pixFmt, int width, int height)
     {
         frame.MakeWritable();
@@ -382,6 +412,10 @@ public sealed unsafe class MkvMediaWriter : IDisposable
             TimeBase = new AVRational(1, fps),
             Framerate = new AVRational(fps, 1),
             PixelFormat = ChooseYuvPixelFormat(codec),
+            ColorRange = AVColorRange.Mpeg,
+            Colorspace = AVColorSpace.Bt709,
+            ColorPrimaries = AVColorPrimaries.Bt709,
+            ColorTrc = AVColorTransferCharacteristic.Bt709,
             GopSize = fps * 2,
             MaxBFrames = 0
         };
@@ -454,9 +488,10 @@ public sealed unsafe class MkvMediaWriter : IDisposable
     }
 
     /// <summary>
-    /// Converts a SourceWidth × SourceHeight BGRA32 buffer into Width × Height YUV and encodes one or more constant-frame-rate video frames.
+    /// Converts a BGRA32 buffer into BT.709 YUV and encodes it at the exact wall-clock <paramref name="ptsIndex"/>
+    /// (in 1/FrameRate units), preserving A/V sync across arbitrary capture or encoder frame drops.
     /// </summary>
-    public void WriteVideoFrameBgra(nint bgraPtr, int bgraStride, int repeatCount = 1)
+    public void WriteVideoFrameBgra(nint bgraPtr, int bgraStride, long ptsIndex)
     {
         lock (_videoLock)
         {
@@ -472,7 +507,6 @@ public sealed unsafe class MkvMediaWriter : IDisposable
             int_array8 srcLinesize = default;
             srcLinesize[0] = bgraStride;
 
-            // NOTE: Sdcb.FFmpeg PixelConverter.Convert takes (srcSlice, srcStride, srcSliceH, dst, dstStride, srcSliceY = 0)
             _pixelConverter.Convert(
                 srcData,
                 srcLinesize,
@@ -482,21 +516,14 @@ public sealed unsafe class MkvMediaWriter : IDisposable
                 0);
 
             _hasConvertedFrame = true;
-
-            int count = Math.Clamp(repeatCount, 1, 6);
-            for (int i = 0; i < count; i++)
-            {
-                _yuvFrame.Pts = Interlocked.Increment(ref _nextVideoPts) - 1;
-                _videoCodecContext.SendFrame(_yuvFrame);
-                DrainVideoPackets();
-            }
+            SendCurrentYuvFrameAtPts(ptsIndex);
         }
     }
 
     /// <summary>
-    /// Repeats the most recently converted YUV frame (used if target window is minimized).
+    /// Emits the most recently converted YUV frame at wall-clock <paramref name="ptsIndex"/>.
     /// </summary>
-    public void RepeatLastVideoFrame()
+    public void RepeatLastVideoFrame(long ptsIndex)
     {
         lock (_videoLock)
         {
@@ -505,10 +532,20 @@ public sealed unsafe class MkvMediaWriter : IDisposable
                 return;
             }
 
-            _yuvFrame.Pts = Interlocked.Increment(ref _nextVideoPts) - 1;
-            _videoCodecContext.SendFrame(_yuvFrame);
-            DrainVideoPackets();
+            SendCurrentYuvFrameAtPts(ptsIndex);
         }
+    }
+
+    private void SendCurrentYuvFrameAtPts(long requestedPtsIndex)
+    {
+        long prev = Interlocked.Read(ref _lastVideoPts);
+        long monotonicPts = Math.Max(prev + 1, requestedPtsIndex);
+        Interlocked.Exchange(ref _lastVideoPts, monotonicPts);
+
+        _yuvFrame.Pts = monotonicPts;
+        _videoCodecContext.SendFrame(_yuvFrame);
+        Interlocked.Increment(ref _encodedVideoFrames);
+        DrainVideoPackets();
     }
 
     private void DrainVideoPackets()
@@ -563,7 +600,11 @@ public sealed unsafe class MkvMediaWriter : IDisposable
         }
     }
 
-    public void FinalizeFile()
+    /// <summary>
+    /// Flushes encoders, optionally anchors the trailing frame to <paramref name="finalPtsIndex"/> if capture stalled just before stop,
+    /// writes the Matroska trailer, and closes the output file. Surfaces any flush/write error explicitly.
+    /// </summary>
+    public void FinalizeFile(long? finalPtsIndex = null)
     {
         lock (_videoLock)
         {
@@ -574,10 +615,18 @@ public sealed unsafe class MkvMediaWriter : IDisposable
                     return;
                 }
 
+                Exception? ioCloseError = null;
                 try
                 {
                     if (_headerWritten)
                     {
+                        if (finalPtsIndex is { } endPts
+                            && _hasConvertedFrame
+                            && endPts > Interlocked.Read(ref _lastVideoPts))
+                        {
+                            SendCurrentYuvFrameAtPts(endPts);
+                        }
+
                         _mixedAudioTrack.Flush();
                         _desktopOnlyAudioTrack?.Flush();
                         _micOnlyAudioTrack?.Flush();
@@ -600,7 +649,15 @@ public sealed unsafe class MkvMediaWriter : IDisposable
                         _formatContext.Pb = null;
                         _ioContext.Dispose();
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        ioCloseError = ex;
+                    }
+                }
+
+                if (ioCloseError is not null)
+                {
+                    throw new IOException($"Failed closing MKV output file '{OutputPath}': {ioCloseError.Message}", ioCloseError);
                 }
             }
         }
@@ -615,11 +672,14 @@ public sealed unsafe class MkvMediaWriter : IDisposable
 
         try
         {
-            FinalizeFile();
+            if (!_finalized)
+            {
+                FinalizeFile();
+            }
         }
         catch
         {
-            // Continue freeing native allocations
+            // Last-resort cleanup when disposed without explicit FinalizeFile()
         }
 
         _disposed = true;

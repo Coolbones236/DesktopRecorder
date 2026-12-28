@@ -15,16 +15,8 @@ public static class AudioDeviceEnumerator
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            string? defaultId = null;
-            try
-            {
-                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                defaultId = def?.ID;
-            }
-            catch
-            {
-                // No default render endpoint connected
-            }
+            using MMDevice? def = TryGetPreferredDefaultEndpoint(enumerator, DataFlow.Render);
+            string? defaultId = def?.ID;
 
             foreach (MMDevice device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
             {
@@ -54,16 +46,9 @@ public static class AudioDeviceEnumerator
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            string? defaultId = null;
-            try
-            {
-                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
-                defaultId = def?.ID;
-            }
-            catch
-            {
-                // No default capture endpoint connected
-            }
+            // Use the exact same Multimedia-first resolution order used when opening the device
+            using MMDevice? def = TryGetPreferredDefaultEndpoint(enumerator, DataFlow.Capture);
+            string? defaultId = def?.ID;
 
             foreach (MMDevice device in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
             {
@@ -85,7 +70,7 @@ public static class AudioDeviceEnumerator
 
     public static MMDevice? ResolveDevice(DataFlow flow, string? deviceId)
     {
-        var enumerator = new MMDeviceEnumerator();
+        using var enumerator = new MMDeviceEnumerator();
         try
         {
             if (!string.IsNullOrWhiteSpace(deviceId))
@@ -105,16 +90,34 @@ public static class AudioDeviceEnumerator
                 }
             }
 
-            Role role = flow == DataFlow.Render ? Role.Multimedia : Role.Multimedia;
-            return enumerator.GetDefaultAudioEndpoint(flow, role);
+            return TryGetPreferredDefaultEndpoint(enumerator, flow);
         }
         catch
         {
             return null;
         }
-        finally
+    }
+
+    /// <summary>
+    /// Consistently selects Role.Multimedia first (matching Windows' primary "Default Device" setting),
+    /// falling back to Role.Console and Role.Communications only if no Multimedia default exists.
+    /// </summary>
+    private static MMDevice? TryGetPreferredDefaultEndpoint(MMDeviceEnumerator enumerator, DataFlow flow)
+    {
+        foreach (Role role in new[] { Role.Multimedia, Role.Console, Role.Communications })
         {
-            enumerator.Dispose();
+            try
+            {
+                if (enumerator.TryGetDefaultAudioEndpoint(flow, role, out MMDevice? endpoint) && endpoint is not null)
+                {
+                    return endpoint;
+                }
+            }
+            catch
+            {
+                // Continue trying fallback role
+            }
         }
+        return null;
     }
 }

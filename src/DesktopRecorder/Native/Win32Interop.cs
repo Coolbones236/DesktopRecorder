@@ -291,4 +291,10 @@ internal static class Win32Interop
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
     public static extern nint SetWindowLongPtr(nint hWnd, int nIndex, nint dwNewLong);
+
+    public const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PrintWindow(nint hwnd, nint hdcBlt, uint nFlags);
 }
