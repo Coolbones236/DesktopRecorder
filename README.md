@@ -139,11 +139,15 @@ dotnet test --filter "Category!=HardwareRequired"
 dotnet test
 
 # Package standalone single-file executable into .\publish\DesktopRecorder.exe
-.\build-standalone.ps1
+powershell -ExecutionPolicy Bypass -File .\build-standalone.ps1
+
+# Optional flags: run tests first, close an idle tray instance, publish to a custom folder, or auto-launch
+powershell -ExecutionPolicy Bypass -File .\build-standalone.ps1 -RunTests -CloseRunning -Launch
+powershell -ExecutionPolicy Bypass -File .\build-standalone.ps1 -OutputDir .\publish\v1.2
 ```
 
 > [!NOTE]
-> `build-standalone.ps1` detects whether `DesktopRecorder.exe` is currently running in the system tray and refuses to force-kill it so an active recording is never interrupted. Exit the tray app before rebuilding in place, or pass `-OutputDir .\publish\next` to publish alongside a running instance.
+> `build-standalone.ps1` checks whether **Obinyx LiteCapture** (`DesktopRecorder.exe`) is currently running in the system tray so an active recording is never silently killed. In an interactive terminal it will ask for confirmation (`[y/N]`) before closing a running instance; in non-interactive shells it aborts safely unless `-CloseRunning` or an alternate `-OutputDir` is passed.
 
 <details>
 <summary><strong>📂 Repository Structure</strong> (click to expand)</summary>
