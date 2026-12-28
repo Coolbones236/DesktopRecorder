@@ -201,4 +201,4 @@ This project is licensed under the **GNU General Public License v3.0 (`GPL-3.0-o
 
 Developed and maintained by **[Obinyx Labs](https://obinyxlabs.com)** — an independent studio building purposeful software, intelligent automation tools, and interactive worlds.
 
-*Make it purposeful. Make it exceptional.*
+*Made with a purpose.*
